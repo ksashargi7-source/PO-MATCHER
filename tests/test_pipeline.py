@@ -1,0 +1,208 @@
+"""Unit and integration tests for PO & Tax Invoice matching pipeline."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import openpyxl
+
+from src.config import ExcelColors
+from src.drive_connector import LocalDriveConnector
+from src.llm_comparator import ParameterComparisonResult
+from src.pipeline import run_matching_pipeline
+
+
+class StubOcrEngine:
+    """Stub OCR engine returning predetermined text per invoice file."""
+
+    def extract_text(self, file_path: Path) -> str:
+        if "PO-1001" in str(file_path):
+            return (
+                "TAX INVOICE\n"
+                "Invoice Number: INV-1001\n"
+                "Invoice Date: 2026-11-10\n"
+                "Vendor Name: Alpha Corp\n"
+                "Tax Amount: 180\n"
+                "Total Amount: 1180\n"
+            )
+        return (
+            "TAX INVOICE\n"
+            "Invoice Number: INV-1002\n"
+            "Invoice Date: 2026-11-12\n"
+            "Vendor Name: Beta Ltd\n"
+            "Total Amount: 2000\n"
+        )
+
+
+class StubComparator:
+    """Stub comparator simulating gemini-2.5-flash-lite structured responses."""
+
+    def compare(
+        self,
+        po_number: str,
+        excel_params: dict[str, str],
+        invoice_ocr_text: str,
+    ) -> list[ParameterComparisonResult]:
+        if po_number == "PO-1001":
+            return [
+                ParameterComparisonResult(
+                    parameter_name=k,
+                    excel_value=v,
+                    invoice_value=v,
+                    status="MATCH",
+                    comment="",
+                )
+                for k, v in excel_params.items()
+            ]
+
+        # PO-1002: Tax Amount missing, Total Amount mismatched
+        results: list[ParameterComparisonResult] = []
+        for k, v in excel_params.items():
+            if k == "Tax Amount":
+                results.append(
+                    ParameterComparisonResult(
+                        parameter_name=k,
+                        excel_value=v,
+                        invoice_value=None,
+                        status="MISSING",
+                        comment="Missing: Tax Amount not found in Tax Invoice.",
+                    )
+                )
+            elif k == "Total Amount":
+                results.append(
+                    ParameterComparisonResult(
+                        parameter_name=k,
+                        excel_value=v,
+                        invoice_value="2000",
+                        status="MISMATCH",
+                        comment=f"Mismatch: Excel='{v}' vs Invoice='2000'",
+                    )
+                )
+            else:
+                results.append(
+                    ParameterComparisonResult(
+                        parameter_name=k,
+                        excel_value=v,
+                        invoice_value=v,
+                        status="MATCH",
+                        comment="",
+                    )
+                )
+        return results
+
+
+def _build_test_excel() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["PO Number", "Invoice Number", "Invoice Date", "Vendor Name", "Tax Amount", "Total Amount"])
+    ws.append(["PO-1001", "INV-1001", "2026-11-10", "Alpha Corp", "180", "1180"])
+    ws.append(["PO-1002", "INV-1002", "2026-11-12", "Beta Ltd", "300", "2300"])
+    ws.append(["PO-9999", "INV-9999", "2026-11-15", "Missing PO", "100", "1100"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_pipeline_colors_and_comments(tmp_path: Path) -> None:
+    # Create Drive folders for PO-1001 and PO-1002 (PO-9999 intentionally absent)
+    (tmp_path / "PO-1001").mkdir()
+    (tmp_path / "PO-1001" / "Tax Invoice.pdf").write_bytes(b"%PDF-1.4 dummy")
+    (tmp_path / "PO-1002").mkdir()
+    (tmp_path / "PO-1002" / "Tax_Invoice_1002.pdf").write_bytes(b"%PDF-1.4 dummy")
+
+    drive = LocalDriveConnector(tmp_path)
+    excel_bytes = _build_test_excel()
+    params = ["Invoice Number", "Invoice Date", "Vendor Name", "Tax Amount", "Total Amount"]
+
+    result = run_matching_pipeline(
+        excel_bytes=excel_bytes,
+        po_column="PO Number",
+        parameter_columns=params,
+        drive=drive,
+        ocr_engine=StubOcrEngine(),
+        comparator=StubComparator(),
+    )
+
+    assert result.total_rows == 3
+    assert result.matched_count == 1
+    assert result.red_count == 1
+    assert result.yellow_count == 1
+
+    # Inspect annotated Excel output
+    out_wb = openpyxl.load_workbook(io.BytesIO(result.annotated_excel_bytes))
+    ws = out_wb["Sheet1"]
+
+    # Row 2 (PO-1001): All Green, no error comments
+    for col in range(1, 7):
+        assert ws.cell(row=2, column=col).fill.start_color.rgb.endswith(ExcelColors.GREEN)
+        assert ws.cell(row=2, column=col).comment is None
+
+    # Row 3 (PO-1002): Columns 2,3,4 Green; Columns 5 (Tax Amount) & 6 (Total Amount) Red + Comments
+    for col in (2, 3, 4):
+        assert ws.cell(row=3, column=col).fill.start_color.rgb.endswith(ExcelColors.GREEN)
+    assert ws.cell(row=3, column=5).fill.start_color.rgb.endswith(ExcelColors.RED)
+    assert "Missing" in ws.cell(row=3, column=5).comment.text
+    assert ws.cell(row=3, column=6).fill.start_color.rgb.endswith(ExcelColors.RED)
+    assert "Mismatch" in ws.cell(row=3, column=6).comment.text
+
+    # Row 4 (PO-9999): PO cell (col 1) Yellow + Comment
+    assert ws.cell(row=4, column=1).fill.start_color.rgb.endswith(ExcelColors.YELLOW)
+    assert "not found" in ws.cell(row=4, column=1).comment.text.lower()
+
+
+def test_uncached_date_formula_and_total_row_skip() -> None:
+    from datetime import datetime
+    from src.excel_processor import read_excel_rows
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["PO Number", "Month of Purchase", "Invoice Date"])
+    ws.append(["SAMPLE-PO-001", "=DATE(YEAR(C2),MONTH(C2),1)", datetime(2026, 4, 10)])
+    ws["B2"].number_format = "mmm-yy"
+    ws["C2"].number_format = r"dd\-mmm\-yy"
+    ws.append(["TOTAL", None, None])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    rows, _ = read_excel_rows(buf.getvalue(), "PO Number", ["Month of Purchase", "Invoice Date"])
+    assert len(rows) == 1
+    assert rows[0].po_number == "SAMPLE-PO-001"
+    assert rows[0].parameters["Month of Purchase"] == "Apr-26"
+    assert rows[0].parameters["Invoice Date"] == "10-Apr-26"
+
+
+def test_duplicate_po_number_flagged(tmp_path: Path) -> None:
+    (tmp_path / "PO-1001").mkdir()
+    (tmp_path / "PO-1001" / "Tax Invoice.pdf").write_bytes(b"%PDF-1.4 dummy")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["PO Number", "Invoice Number", "Invoice Date", "Vendor Name", "Tax Amount", "Total Amount"])
+    ws.append(["PO-1001", "INV-1001", "2026-11-10", "Alpha Corp", "180", "1180"])
+    ws.append(["PO-1001", "INV-1001", "2026-11-10", "Alpha Corp", "180", "1180"])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    result = run_matching_pipeline(
+        excel_bytes=buf.getvalue(),
+        po_column="PO Number",
+        parameter_columns=["Invoice Number", "Invoice Date", "Vendor Name", "Tax Amount", "Total Amount"],
+        drive=LocalDriveConnector(tmp_path),
+        ocr_engine=StubOcrEngine(),
+        comparator=StubComparator(),
+    )
+
+    assert result.total_rows == 2
+    assert result.matched_count == 1
+    assert result.duplicate_count == 1
+    assert result.summaries[1].overall_status == "DUPLICATE_PO"
+    assert "duplicate po number" in result.summaries[1].details.lower()
+
+    out_wb = openpyxl.load_workbook(io.BytesIO(result.annotated_excel_bytes))
+    out_ws = out_wb["Sheet1"]
+    assert out_ws.cell(row=3, column=1).fill.start_color.rgb.endswith(ExcelColors.YELLOW)
+    assert "duplicate po number" in out_ws.cell(row=3, column=1).comment.text.lower()

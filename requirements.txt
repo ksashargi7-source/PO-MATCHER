@@ -1,0 +1,16 @@
+streamlit>=1.50.0
+openpyxl>=3.1.5
+pandas>=2.0.0
+google-genai>=2.20.0
+pydantic>=2.10.0
+python-dotenv>=1.0.0
+pymupdf>=1.24.0
+Pillow>=10.0.0
+sqlalchemy>=2.0.0
+psycopg[binary]>=3.1.0
+bcrypt>=4.0.0
+# Optional for Chandra 2 OCR local inference:
+# chandra-ocr[hf]
+# Optional for Google Drive API (if not using local/mounted Drive):
+google-api-python-client>=2.100.0
+google-auth>=2.20.0

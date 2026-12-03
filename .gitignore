@@ -1,0 +1,12 @@
+.env
+service-account.json
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.db
+sample_drive/
+sample_input.xlsx
+generated_po_folders/
+tax_invoice/
+audit.log
