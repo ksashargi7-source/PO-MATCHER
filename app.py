@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 
 import pandas as pd
 import streamlit as st
@@ -412,10 +413,14 @@ with tab_audit:
                         model=config.gemini_model,
                     )
 
+                    now_ts = time.monotonic()
                     job_state: dict[str, object] = {
                         "running": True,
                         "current": 0,
                         "total": 1,
+                        "started_at": now_ts,
+                        "phase_started_at": now_ts,
+                        "finished_at": None,
                         "message": "Initializing verification...",
                         "result": None,
                         "error": None,
@@ -428,8 +433,13 @@ with tab_audit:
                     def _run_in_background() -> None:
                         try:
                             def on_progress(current: int, total: int, message: str) -> None:
+                                norm_total = max(total, 1)
+                                prev_curr = int(job_state.get("current", 0))
+                                prev_tot = int(job_state.get("total", 1))
+                                if norm_total != prev_tot or current < prev_curr:
+                                    job_state["phase_started_at"] = time.monotonic()
                                 job_state["current"] = current
-                                job_state["total"] = max(total, 1)
+                                job_state["total"] = norm_total
                                 job_state["message"] = message
 
                             res = run_matching_pipeline(
@@ -462,6 +472,7 @@ with tab_audit:
                         except Exception as exc:
                             job_state["error"] = str(exc)
                         finally:
+                            job_state["finished_at"] = time.monotonic()
                             job_state["running"] = False
 
                     threading.Thread(target=_run_in_background, daemon=True).start()
@@ -473,11 +484,30 @@ with tab_audit:
         if not job:
             return
 
+        def _fmt_duration(seconds: float) -> str:
+            secs = max(0, int(round(seconds)))
+            mins, rem = divmod(secs, 60)
+            if mins >= 60:
+                hrs, mins = divmod(mins, 60)
+                return f"{hrs}h {mins}m {rem}s"
+            if mins > 0:
+                return f"{mins}m {rem}s"
+            return f"{rem}s"
+
         if job.get("running"):
             curr = int(job.get("current", 0))
             tot = max(int(job.get("total", 1)), 1)
             msg = str(job.get("message", "Auditing PO folders and Tax Invoices..."))
-            st.progress(min(curr / tot, 1.0), text=msg)
+            started_at = float(job.get("started_at") or time.monotonic())
+            phase_started_at = float(job.get("phase_started_at") or started_at)
+            total_elapsed = time.monotonic() - started_at
+            phase_elapsed = time.monotonic() - phase_started_at
+            if curr >= 1 and tot > curr:
+                eta_seconds = (phase_elapsed / curr) * (tot - curr)
+                eta_label = f" · Elapsed: {_fmt_duration(total_elapsed)} · Est. remaining: ~{_fmt_duration(eta_seconds)}"
+            else:
+                eta_label = f" · Elapsed: {_fmt_duration(total_elapsed)} · Estimating time..."
+            st.progress(min(curr / tot, 1.0), text=f"{msg}{eta_label}")
             st.info("Verification is running in the background. You can safely switch tabs without stopping it.")
             return
 
