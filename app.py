@@ -699,7 +699,7 @@ with tab_users:
 
                 if st.form_submit_button("Save Integration Settings", type="primary"):
                     updates: dict[str, str] = {
-                        "GEMINI_MODEL": new_gemini_model.strip() or "gemini-2.5-flash-lite",
+                        "GEMINI_MODEL": new_gemini_model.strip() or "gemini-3.5-flash-lite",
                         "DRIVE_MODE": new_drive_mode,
                         "DRIVE_ROOT_PATH": new_local_path.strip() or "./sample_drive",
                         "GOOGLE_DRIVE_ROOT_FOLDER_ID": _extract_drive_folder_id(new_drive_folder),
