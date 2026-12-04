@@ -287,7 +287,7 @@ with hdr_right:
         st.session_state["auth_role"] = None
         st.rerun()
 
-tab_audit, tab_drive = st.tabs(["Run Audit", "Drive Explorer"])
+tab_audit, tab_drive, tab_users = st.tabs(["Run Audit", "Drive Explorer", "User Management"])
 
 # ---------------------------------------------------------------------------
 # TAB 1: RUN AUDIT
@@ -568,3 +568,93 @@ with tab_drive:
                 st.dataframe(pd.DataFrame(cached_folders), width="stretch", hide_index=True)
         else:
             st.caption("Click **Refresh PO Folders** to view available Purchase Order folders.")
+
+# ---------------------------------------------------------------------------
+# TAB 3: USER MANAGEMENT
+# ---------------------------------------------------------------------------
+with tab_users:
+    st.subheader("Account & User Management")
+    current_user = st.session_state.get("auth_user") or ""
+    current_role = st.session_state.get("auth_role") or "user"
+
+    if not config.database_url:
+        st.error("Database connection (`DATABASE_URL`) is not configured.")
+    else:
+        user_db = DatabaseStore(config.database_url)
+
+        col_pw, col_create = st.columns(2)
+        with col_pw:
+            st.markdown("#### Change My Password")
+            with st.form("change_own_password_form", clear_on_submit=True):
+                curr_pw = st.text_input("Current Password", type="password")
+                new_pw = st.text_input("New Password", type="password")
+                confirm_pw = st.text_input("Confirm New Password", type="password")
+                if st.form_submit_button("Update My Password", type="primary"):
+                    if not curr_pw or not new_pw:
+                        st.error("Please fill in all password fields.")
+                    elif new_pw != confirm_pw:
+                        st.error("New passwords do not match.")
+                    elif user_db.authenticate_user(current_user, curr_pw) is None:
+                        st.error("Current password is incorrect.")
+                    elif user_db.update_password(current_user, new_pw):
+                        st.success("Password updated successfully.")
+                    else:
+                        st.error("Could not update password.")
+
+        with col_create:
+            if current_role == "admin":
+                st.markdown("#### Create New User")
+                with st.form("create_user_form", clear_on_submit=True):
+                    new_username = st.text_input("New Username", placeholder="e.g. auditor1")
+                    new_user_pw = st.text_input("Initial Password", type="password")
+                    new_user_role = st.selectbox("Role", options=["user", "admin"])
+                    if st.form_submit_button("Create User", type="primary"):
+                        if not new_username.strip() or not new_user_pw:
+                            st.error("Username and password are required.")
+                        elif user_db.ensure_user(new_username, new_user_pw, role=new_user_role):
+                            st.success(f"User `{new_username.strip()}` created ({new_user_role}).")
+                        else:
+                            st.warning(f"User `{new_username.strip()}` already exists.")
+            else:
+                st.info("Sign in as an **admin** to create users or reset other accounts.")
+
+        if current_role == "admin":
+            st.divider()
+            users = user_db.list_users()
+            col_list, col_reset = st.columns(2)
+            with col_list:
+                st.markdown("#### Existing Users")
+                if users:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "Username": uname,
+                                    "Role": urole,
+                                    "Created": created_at.strftime("%Y-%m-%d %H:%M")
+                                    if created_at
+                                    else "-",
+                                }
+                                for uname, urole, created_at in users
+                            ]
+                        ),
+                        width="stretch",
+                        hide_index=True,
+                    )
+                else:
+                    st.info("No users found.")
+
+            with col_reset:
+                st.markdown("#### Reset User Password")
+                usernames = [u[0] for u in users]
+                if usernames:
+                    with st.form("admin_reset_password_form", clear_on_submit=True):
+                        target_user = st.selectbox("Select User", options=usernames)
+                        reset_pw = st.text_input("New Password", type="password", key="admin_reset_pw")
+                        if st.form_submit_button("Reset Password"):
+                            if not reset_pw:
+                                st.error("New password is required.")
+                            elif user_db.update_password(target_user, reset_pw):
+                                st.success(f"Password updated for `{target_user}`.")
+                            else:
+                                st.error("Could not update password.")

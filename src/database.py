@@ -182,8 +182,12 @@ class DatabaseStore:
         """Create a user if not present. Returns True if created, False if already exists."""
         self.init_db()
         clean_user = username.strip()
+        if not clean_user or not password:
+            return False
         with Session(self.engine) as session:
-            existing = session.execute(select(User).where(User.username == clean_user)).scalar_one_or_none()
+            existing = session.execute(
+                select(User).where(func.lower(User.username) == clean_user.lower())
+            ).scalar_one_or_none()
             if existing is not None:
                 return False
             session.add(
@@ -193,6 +197,31 @@ class DatabaseStore:
                     role=role,
                 )
             )
+            session.commit()
+            return True
+
+    def list_users(self) -> list[tuple[str, str, datetime]]:
+        """Return (username, role, created_at) for all users ordered by username."""
+        self.init_db()
+        with Session(self.engine) as session:
+            rows = session.execute(
+                select(User.username, User.role, User.created_at).order_by(User.username)
+            ).all()
+            return [(r.username, r.role, r.created_at) for r in rows]
+
+    def update_password(self, username: str, new_password: str) -> bool:
+        """Update a user's password hash. Returns True if updated, False if user not found."""
+        self.init_db()
+        clean_user = username.strip()
+        if not clean_user or not new_password:
+            return False
+        with Session(self.engine) as session:
+            user = session.execute(
+                select(User).where(func.lower(User.username) == clean_user.lower())
+            ).scalar_one_or_none()
+            if user is None:
+                return False
+            user.password_hash = hash_password(new_password)
             session.commit()
             return True
 
