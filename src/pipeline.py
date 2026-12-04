@@ -120,11 +120,21 @@ def run_matching_pipeline(
         if use_direct_vision:
             images = _load_images(_lookup.invoice_path)
             if images:
-                return _idx, comparator.compare_images(
-                    po_number=_row.po_number,
-                    excel_params=_row.parameters,
-                    images=images,
-                )
+                try:
+                    return _idx, comparator.compare_images(
+                        po_number=_row.po_number,
+                        excel_params=_row.parameters,
+                        images=images,
+                    )
+                except Exception:
+                    if getattr(ocr_engine, "backup_ocr_url", "") and hasattr(ocr_engine, "_extract_with_minimines_ocr"):
+                        backup_text = ocr_engine._extract_with_minimines_ocr(images)
+                        return _idx, comparator.compare(
+                            po_number=_row.po_number,
+                            excel_params=_row.parameters,
+                            invoice_ocr_text=backup_text,
+                        )
+                    raise
             return _idx, comparator.compare(
                 po_number=_row.po_number,
                 excel_params=_row.parameters,

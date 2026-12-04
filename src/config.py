@@ -38,6 +38,9 @@ class AppConfig:
     chandra_model_id: str = field(
         default_factory=lambda: os.getenv("CHANDRA_MODEL_ID", "datalab-to/chandra-ocr-2")
     )
+    backup_ocr_url: str = field(
+        default_factory=lambda: os.getenv("BACKUP_OCR_URL", "https://ocr.m-mines.in/ocr")
+    )
 
     database_url: str = field(default_factory=lambda: os.getenv("DATABASE_URL", "sqlite:///./po_matching.db"))
 

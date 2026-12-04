@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from typing import Protocol
 from PIL import Image
@@ -52,11 +53,13 @@ class Chandra2OcrEngine:
         model_id: str = "datalab-to/chandra-ocr-2",
         gemini_api_key: str = "",
         gemini_model: str = "gemini-3.5-flash-lite",
+        backup_ocr_url: str = "https://ocr.m-mines.in/ocr",
     ) -> None:
         self.method = method.lower().strip()
         self.model_id = model_id
         self.gemini_api_key = gemini_api_key
         self.gemini_model = gemini_model
+        self.backup_ocr_url = backup_ocr_url.strip()
 
     def extract_text(self, file_path: Path) -> str:
         """Extract markdown/text from a Tax Invoice using the configured OCR backend."""
@@ -71,17 +74,45 @@ class Chandra2OcrEngine:
             return self._extract_with_chandra_manager(images, self.method)
         if self.method == "gemini_vision":
             return self._extract_with_gemini_vision(images)
+        if self.method == "minimines_ocr":
+            return self._extract_with_minimines_ocr(images)
         if self.method == "transformers":
             return self._extract_with_transformers(images)
 
         raise ValueError(
             f"Unsupported CHANDRA_OCR_METHOD '{self.method}'. "
-            "Use 'hf', 'vllm', 'gemini_vision', 'transformers', or 'pymupdf_fallback'."
+            "Use 'hf', 'vllm', 'gemini_vision', 'minimines_ocr', 'transformers', or 'pymupdf_fallback'."
         )
 
+    def _extract_with_minimines_ocr(self, images: list[Image.Image]) -> str:
+        """Extract text from invoice page images via the remote RapidOCR service (ocr.m-mines.in)."""
+        if not self.backup_ocr_url:
+            raise ValueError("BACKUP_OCR_URL is not configured.")
+        import httpx
+
+        pages_text: list[str] = []
+        with httpx.Client(timeout=60.0) as client:
+            for idx, img in enumerate(images, start=1):
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                resp = client.post(
+                    self.backup_ocr_url,
+                    files={"file": (f"page_{idx}.png", buf.getvalue(), "image/png")},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                if not payload.get("ok"):
+                    raise RuntimeError(f"Backup OCR error: {payload.get('error', 'unknown error')}")
+                lines = payload.get("lines") or []
+                if lines:
+                    pages_text.append("\n".join(str(line) for line in lines))
+        return "\n\n---\n\n".join(pages_text)
+
     def _extract_with_gemini_vision(self, images: list[Image.Image]) -> str:
-        """Extract structured Markdown from scanned invoice images using Gemini Vision."""
+        """Extract structured Markdown from scanned invoice images using Gemini Vision, with backup OCR."""
         if not self.gemini_api_key:
+            if self.backup_ocr_url:
+                return self._extract_with_minimines_ocr(images)
             raise ValueError("GEMINI_API_KEY is required for 'gemini_vision' OCR mode.")
         from google import genai
         from src.gemini_utils import generate_with_retry_and_fallback
@@ -91,12 +122,17 @@ class Chandra2OcrEngine:
             "Extract all text, tables, headers, and key-value fields from these tax invoice pages "
             "into clean Markdown. Preserve exact numbers, dates, PO numbers, GST/tax values, and totals."
         )
-        resp = generate_with_retry_and_fallback(
-            client=client,
-            primary_model=self.gemini_model,
-            contents=[prompt, *images],
-        )
-        return resp.text.strip() if resp.text else ""
+        try:
+            resp = generate_with_retry_and_fallback(
+                client=client,
+                primary_model=self.gemini_model,
+                contents=[prompt, *images],
+            )
+            return resp.text.strip() if resp.text else ""
+        except Exception:
+            if self.backup_ocr_url:
+                return self._extract_with_minimines_ocr(images)
+            raise
 
     def _extract_with_chandra_manager(self, images: list[Image.Image], method: str) -> str:
         try:

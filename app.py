@@ -407,6 +407,7 @@ with tab_audit:
                         model_id=config.chandra_model_id,
                         gemini_api_key=config.gemini_api_key,
                         gemini_model=config.gemini_model,
+                        backup_ocr_url=config.backup_ocr_url,
                     )
                     comparator = GeminiInvoiceComparator(
                         api_key=config.gemini_api_key,
