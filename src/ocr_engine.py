@@ -15,7 +15,7 @@ class OcrEngine(Protocol):
         ...
 
 
-def _pdf_to_images(pdf_path: Path, dpi: int = 200) -> list[Image.Image]:
+def _pdf_to_images(pdf_path: Path, dpi: int = 150) -> list[Image.Image]:
     """Render each page of a PDF into a PIL Image using PyMuPDF."""
     import pymupdf
 
@@ -88,19 +88,15 @@ class Chandra2OcrEngine:
 
         client = genai.Client(api_key=self.gemini_api_key)
         prompt = (
-            "Extract all text, tables, headers, and key-value fields from this tax invoice image "
+            "Extract all text, tables, headers, and key-value fields from these tax invoice pages "
             "into clean Markdown. Preserve exact numbers, dates, PO numbers, GST/tax values, and totals."
         )
-        pages_text: list[str] = []
-        for img in images:
-            resp = generate_with_retry_and_fallback(
-                client=client,
-                primary_model=self.gemini_model,
-                contents=[prompt, img],
-            )
-            if resp.text:
-                pages_text.append(resp.text.strip())
-        return "\n\n---\n\n".join(pages_text)
+        resp = generate_with_retry_and_fallback(
+            client=client,
+            primary_model=self.gemini_model,
+            contents=[prompt, *images],
+        )
+        return resp.text.strip() if resp.text else ""
 
     def _extract_with_chandra_manager(self, images: list[Image.Image], method: str) -> str:
         try:

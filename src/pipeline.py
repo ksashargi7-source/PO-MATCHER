@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import re
+import threading
 from typing import Callable
 
 from src.config import ExcelColors
@@ -14,7 +16,7 @@ from src.excel_processor import (
     read_excel_rows,
 )
 from src.llm_comparator import InvoiceComparator
-from src.ocr_engine import OcrEngine
+from src.ocr_engine import OcrEngine, _load_images
 
 
 def _format_plain_number(val: str | None) -> str:
@@ -76,6 +78,7 @@ def run_matching_pipeline(
     annotations: list[CellAnnotation] = []
     summaries: list[RowMatchSummary] = []
     ocr_cache: dict[str, str] = {}
+    ocr_cache_lock = threading.Lock()
     seen_po_rows: dict[str, int] = {}
 
     matched_count = 0
@@ -84,12 +87,86 @@ def run_matching_pipeline(
     duplicate_count = 0
     total = len(rows)
 
+    # Phase 1: Check duplicates and fetch Tax Invoices sequentially (Drive API is not thread-safe)
+    prepared: list[tuple[int, object, object | None, str | None]] = []
     for idx, row in enumerate(rows, start=1):
         if progress_callback:
-            progress_callback(idx, total, f"Processing PO '{row.po_number or '<empty>'}' (row {row.row_index})...")
+            progress_callback(idx, total, f"Fetching PO '{row.po_number or '<empty>'}' (row {row.row_index})...")
 
         po_key = row.po_number.strip().lower()
         if po_key and po_key in seen_po_rows:
+            prepared.append((idx, row, None, "DUPLICATE"))
+            continue
+        if po_key:
+            seen_po_rows[po_key] = row.row_index
+
+        lookup = drive.find_tax_invoice(row.po_number)
+        if not lookup.po_folder_found or not lookup.invoice_found or lookup.invoice_path is None:
+            prepared.append((idx, row, lookup, "MISSING"))
+            continue
+
+        prepared.append((idx, row, lookup, "READY"))
+
+    # Phase 2: Run Gemini Vision / OCR + comparison concurrently across ready rows
+    use_direct_vision = (
+        getattr(ocr_engine, "method", "") == "gemini_vision"
+        and hasattr(comparator, "compare_images")
+    )
+    comparisons_by_idx: dict[int, list[object]] = {}
+    ready_items = [(idx, row, lookup) for idx, row, lookup, state in prepared if state == "READY"]
+
+    def _process_ready_row(item: tuple[int, object, object]) -> tuple[int, list[object]]:
+        _idx, _row, _lookup = item
+        if use_direct_vision:
+            images = _load_images(_lookup.invoice_path)
+            if images:
+                return _idx, comparator.compare_images(
+                    po_number=_row.po_number,
+                    excel_params=_row.parameters,
+                    images=images,
+                )
+            return _idx, comparator.compare(
+                po_number=_row.po_number,
+                excel_params=_row.parameters,
+                invoice_ocr_text="",
+            )
+
+        cache_key = str(_lookup.invoice_path)
+        with ocr_cache_lock:
+            invoice_text = ocr_cache.get(cache_key)
+        if invoice_text is None:
+            extracted = ocr_engine.extract_text(_lookup.invoice_path)
+            with ocr_cache_lock:
+                ocr_cache[cache_key] = extracted
+                invoice_text = extracted
+
+        return _idx, comparator.compare(
+            po_number=_row.po_number,
+            excel_params=_row.parameters,
+            invoice_ocr_text=invoice_text,
+        )
+
+    if ready_items:
+        completed_ai = 0
+        total_ai = len(ready_items)
+        with ThreadPoolExecutor(max_workers=min(4, total_ai)) as executor:
+            futures = {executor.submit(_process_ready_row, item): item for item in ready_items}
+            for future in as_completed(futures):
+                _idx, comps = future.result()
+                comparisons_by_idx[_idx] = comps
+                completed_ai += 1
+                if progress_callback:
+                    progress_callback(
+                        completed_ai,
+                        total_ai,
+                        f"Audited {completed_ai}/{total_ai} Tax Invoices via Gemini Cloud...",
+                    )
+
+    # Phase 3: Assemble annotations and summaries in original Excel row order
+    seen_po_rows.clear()
+    for idx, row, lookup, state in prepared:
+        po_key = row.po_number.strip().lower()
+        if state == "DUPLICATE":
             duplicate_count += 1
             first_row = seen_po_rows[po_key]
             dup_reason = f"Duplicate PO Number '{row.po_number}' (already appeared at row {first_row})."
@@ -116,8 +193,7 @@ def run_matching_pipeline(
         if po_key:
             seen_po_rows[po_key] = row.row_index
 
-        lookup = drive.find_tax_invoice(row.po_number)
-        if not lookup.po_folder_found or not lookup.invoice_found or lookup.invoice_path is None:
+        if state == "MISSING":
             yellow_count += 1
             reason = lookup.error_reason or "PO folder or Tax Invoice missing in Drive."
             annotations.append(
@@ -141,16 +217,7 @@ def run_matching_pipeline(
             )
             continue
 
-        cache_key = str(lookup.invoice_path)
-        if cache_key not in ocr_cache:
-            ocr_cache[cache_key] = ocr_engine.extract_text(lookup.invoice_path)
-        invoice_text = ocr_cache[cache_key]
-
-        comparisons = comparator.compare(
-            po_number=row.po_number,
-            excel_params=row.parameters,
-            invoice_ocr_text=invoice_text,
-        )
+        comparisons = comparisons_by_idx[idx]
         comp_by_name = {c.parameter_name: c for c in comparisons}
 
         row_has_issue = False

@@ -58,24 +58,16 @@ class GeminiInvoiceComparator:
         self._client = genai.Client(api_key=api_key)
         self._model = model
 
-    def compare(
-        self,
-        po_number: str,
-        excel_params: dict[str, str],
-        invoice_ocr_text: str,
-    ) -> list[ParameterComparisonResult]:
-        from google.genai import types
-        from src.gemini_utils import generate_with_retry_and_fallback
-
+    @staticmethod
+    def _build_prompt(po_number: str, excel_params: dict[str, str], invoice_section: str) -> str:
         params_block = "\n".join(
             f"- {name}: {val if val != '' else '<EMPTY IN EXCEL>'}"
             for name, val in excel_params.items()
         )
-
-        prompt = (
+        return (
             "You are a precise financial document auditor.\n"
             f"PO Number: {po_number}\n\n"
-            "Compare the following parameters from the Excel sheet against the Tax Invoice OCR text.\n"
+            "Compare the following parameters from the Excel sheet against the Tax Invoice.\n"
             "Rules:\n"
             "1. Return one result per parameter using the exact same parameter_name.\n"
             "2. Match parameters semantically by meaning, not just exact label:\n"
@@ -100,21 +92,51 @@ class GeminiInvoiceComparator:
             "and write a concise comment explaining what is missing.\n"
             "8. If MATCH, leave comment empty.\n\n"
             f"Excel Parameters:\n{params_block}\n\n"
-            f"Tax Invoice OCR Text:\n{invoice_ocr_text}"
+            f"{invoice_section}"
         )
+
+    def _run_comparison(self, contents: object) -> list[ParameterComparisonResult]:
+        from google.genai import types
+        from src.gemini_utils import generate_with_retry_and_fallback
 
         response = generate_with_retry_and_fallback(
             client=self._client,
             primary_model=self._model,
-            contents=prompt,
+            contents=contents,
             config=types.GenerateContentConfig(
                 temperature=0.0,
                 response_mime_type="application/json",
                 response_schema=InvoiceComparisonResponse,
             ),
         )
-
         parsed = response.parsed
         if parsed is None:
             parsed = InvoiceComparisonResponse.model_validate_json(response.text)
         return parsed.results
+
+    def compare(
+        self,
+        po_number: str,
+        excel_params: dict[str, str],
+        invoice_ocr_text: str,
+    ) -> list[ParameterComparisonResult]:
+        prompt = self._build_prompt(
+            po_number=po_number,
+            excel_params=excel_params,
+            invoice_section=f"Tax Invoice OCR Text:\n{invoice_ocr_text}",
+        )
+        return self._run_comparison(prompt)
+
+    def compare_images(
+        self,
+        po_number: str,
+        excel_params: dict[str, str],
+        images: list[object],
+    ) -> list[ParameterComparisonResult]:
+        """Directly compare Excel parameters against scanned Tax Invoice page images in one call."""
+        prompt = self._build_prompt(
+            po_number=po_number,
+            excel_params=excel_params,
+            invoice_section="Read the attached Tax Invoice page image(s) carefully and compare all parameters.",
+        )
+        return self._run_comparison([prompt, *images])
