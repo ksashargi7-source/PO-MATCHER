@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import re
+import tempfile
 import threading
 
 import pandas as pd
@@ -206,6 +209,49 @@ st.markdown(
 
 config = AppConfig()
 
+
+def _extract_drive_folder_id(raw: str) -> str:
+    """Extract a Google Drive folder ID from a full Drive URL or return the trimmed ID."""
+    val = raw.strip()
+    if not val:
+        return ""
+    match = re.search(r"/folders/([a-zA-Z0-9_-]+)", val)
+    if match:
+        return match.group(1)
+    match_id = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", val)
+    if match_id:
+        return match_id.group(1)
+    return val
+
+
+def _apply_db_settings(cfg: AppConfig) -> None:
+    """Overlay persisted admin settings from the database onto AppConfig."""
+    if not cfg.database_url:
+        return
+    try:
+        saved = DatabaseStore(cfg.database_url).get_settings()
+    except Exception:
+        return
+
+    if saved.get("GEMINI_API_KEY"):
+        cfg.gemini_api_key = saved["GEMINI_API_KEY"]
+    if saved.get("GEMINI_MODEL"):
+        cfg.gemini_model = saved["GEMINI_MODEL"]
+    if saved.get("DRIVE_MODE"):
+        cfg.drive_mode = saved["DRIVE_MODE"]
+    if saved.get("DRIVE_ROOT_PATH"):
+        cfg.drive_root_path = saved["DRIVE_ROOT_PATH"]
+    if saved.get("GOOGLE_DRIVE_ROOT_FOLDER_ID"):
+        cfg.google_drive_root_folder_id = _extract_drive_folder_id(saved["GOOGLE_DRIVE_ROOT_FOLDER_ID"])
+    sa_json = saved.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    if sa_json:
+        sa_path = Path(tempfile.gettempdir()) / "po_matcher_service_account.json"
+        sa_path.write_text(sa_json, encoding="utf-8")
+        cfg.google_service_account_file = str(sa_path)
+
+
+_apply_db_settings(config)
+
 if "auth_user" not in st.session_state:
     st.session_state["auth_user"] = None
 if "auth_role" not in st.session_state:
@@ -287,7 +333,7 @@ with hdr_right:
         st.session_state["auth_role"] = None
         st.rerun()
 
-tab_audit, tab_drive, tab_users = st.tabs(["Run Audit", "Drive Explorer", "User Management"])
+tab_audit, tab_drive, tab_users = st.tabs(["Run Audit", "Drive Explorer", "Admin & Users"])
 
 # ---------------------------------------------------------------------------
 # TAB 1: RUN AUDIT
@@ -570,10 +616,9 @@ with tab_drive:
             st.caption("Click **Refresh PO Folders** to view available Purchase Order folders.")
 
 # ---------------------------------------------------------------------------
-# TAB 3: USER MANAGEMENT
+# TAB 3: ADMIN & USERS
 # ---------------------------------------------------------------------------
 with tab_users:
-    st.subheader("Account & User Management")
     current_user = st.session_state.get("auth_user") or ""
     current_role = st.session_state.get("auth_role") or "user"
 
@@ -581,6 +626,112 @@ with tab_users:
         st.error("Database connection (`DATABASE_URL`) is not configured.")
     else:
         user_db = DatabaseStore(config.database_url)
+
+        if current_role == "admin":
+            st.subheader("API & Drive Integration Settings")
+            try:
+                saved_settings = user_db.get_settings()
+            except Exception:
+                saved_settings = {}
+
+            key_configured = bool(config.gemini_api_key)
+            sa_raw = saved_settings.get("GOOGLE_SERVICE_ACCOUNT_JSON", "")
+            sa_email = ""
+            if sa_raw:
+                try:
+                    sa_email = json.loads(sa_raw).get("client_email", "")
+                except Exception:
+                    sa_email = ""
+
+            with st.form("admin_integration_settings_form", clear_on_submit=False):
+                s_col1, s_col2 = st.columns(2)
+                with s_col1:
+                    new_gemini_key = st.text_input(
+                        "Gemini API Key",
+                        type="password",
+                        placeholder="Configured — leave blank to keep current key"
+                        if key_configured
+                        else "AIza...",
+                    )
+                    new_gemini_model = st.text_input(
+                        "Gemini Model",
+                        value=config.gemini_model,
+                    )
+                    drive_options = ["gdrive", "local"]
+                    default_drive_idx = (
+                        drive_options.index(config.drive_mode)
+                        if config.drive_mode in drive_options
+                        else 0
+                    )
+                    new_drive_mode = st.selectbox(
+                        "Drive Source Mode",
+                        options=drive_options,
+                        index=default_drive_idx,
+                    )
+                    new_drive_folder = st.text_input(
+                        "Google Drive Folder Link or ID",
+                        value=config.google_drive_root_folder_id,
+                        placeholder="https://drive.google.com/drive/folders/... or Folder ID",
+                    )
+                    new_local_path = st.text_input(
+                        "Local Drive Root Path (used when mode is 'local')",
+                        value=config.drive_root_path,
+                    )
+
+                with s_col2:
+                    sa_upload = st.file_uploader(
+                        "Upload Service Account JSON (.json)",
+                        type=["json"],
+                        help="Upload a Google Cloud service account key JSON file.",
+                    )
+                    sa_paste = st.text_area(
+                        "Or Paste Service Account JSON",
+                        value="",
+                        height=155,
+                        placeholder=(
+                            f"Currently configured for: {sa_email}\nLeave blank to keep existing JSON."
+                            if sa_email
+                            else '{\n  "type": "service_account",\n  "client_email": "...",\n  ...\n}'
+                        ),
+                    )
+                    if sa_email:
+                        st.caption(f"Active Service Account: `{sa_email}` (share your Drive folder with this email)")
+
+                if st.form_submit_button("Save Integration Settings", type="primary"):
+                    updates: dict[str, str] = {
+                        "GEMINI_MODEL": new_gemini_model.strip() or "gemini-2.5-flash-lite",
+                        "DRIVE_MODE": new_drive_mode,
+                        "DRIVE_ROOT_PATH": new_local_path.strip() or "./sample_drive",
+                        "GOOGLE_DRIVE_ROOT_FOLDER_ID": _extract_drive_folder_id(new_drive_folder),
+                    }
+                    if new_gemini_key.strip():
+                        updates["GEMINI_API_KEY"] = new_gemini_key.strip()
+
+                    new_sa_json = ""
+                    if sa_upload is not None:
+                        new_sa_json = sa_upload.getvalue().decode("utf-8")
+                    elif sa_paste.strip():
+                        new_sa_json = sa_paste.strip()
+
+                    if new_sa_json:
+                        try:
+                            parsed_sa = json.loads(new_sa_json)
+                            if "client_email" not in parsed_sa or "private_key" not in parsed_sa:
+                                st.error("Invalid Service Account JSON: missing `client_email` or `private_key`.")
+                                st.stop()
+                            updates["GOOGLE_SERVICE_ACCOUNT_JSON"] = json.dumps(parsed_sa)
+                        except json.JSONDecodeError as exc:
+                            st.error(f"Invalid JSON: {exc}")
+                            st.stop()
+
+                    user_db.set_settings(updates)
+                    st.session_state["drive_folders_cache"] = None
+                    st.success("Integration settings saved and applied.")
+                    st.rerun()
+
+            st.divider()
+
+        st.subheader("Account & User Management")
 
         col_pw, col_create = st.columns(2)
         with col_pw:

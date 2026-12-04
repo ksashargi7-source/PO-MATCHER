@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import time
 
 import bcrypt
-from sqlalchemy import DateTime, Integer, LargeBinary, String, create_engine, desc, func, select
+from sqlalchemy import DateTime, Integer, LargeBinary, String, Text, create_engine, desc, func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -48,6 +48,21 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class AppSetting(Base):
+    """Key-value store for admin-configurable runtime settings (API keys, Drive config)."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
 
@@ -240,3 +255,22 @@ class DatabaseStore:
             if verify_password(password, user.password_hash):
                 return user.username, user.role
             return None
+
+    def get_settings(self) -> dict[str, str]:
+        """Return all stored runtime settings as {key: value}."""
+        self.init_db()
+        with Session(self.engine) as session:
+            rows = session.execute(select(AppSetting)).scalars().all()
+            return {row.key: row.value for row in rows}
+
+    def set_settings(self, updates: dict[str, str]) -> None:
+        """Upsert one or more runtime settings."""
+        self.init_db()
+        with Session(self.engine) as session:
+            for key, value in updates.items():
+                existing = session.get(AppSetting, key)
+                if existing is None:
+                    session.add(AppSetting(key=key, value=value))
+                else:
+                    existing.value = value
+            session.commit()
