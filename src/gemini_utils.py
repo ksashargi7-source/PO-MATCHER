@@ -10,6 +10,9 @@ from google.genai.errors import APIError, ServerError
 DEFAULT_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash",
     "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.6-flash",
 )
 
 
@@ -19,7 +22,7 @@ def generate_with_retry_and_fallback(
     contents: Any,
     config: Any = None,
     fallback_models: tuple[str, ...] = DEFAULT_FALLBACK_MODELS,
-    retries_per_model: int = 2,
+    retries_per_model: int = 3,
 ) -> Any:
     """Call models.generate_content with backoff retries and fallback models on 503/429."""
     models_to_try = [primary_model] + [m for m in fallback_models if m != primary_model]

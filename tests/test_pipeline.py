@@ -371,3 +371,55 @@ def test_title_banner_row_skipped_for_header_detection() -> None:
     assert rows[0].row_index == 4
     assert rows[0].po_number == "PO-4001"
     assert rows[0].parameters["Month"] == "April"
+
+
+def test_display_only_columns_uncolored_and_po_copy_ignored(tmp_path: Path) -> None:
+    po_dir = tmp_path / "April" / "Purchase Orders" / "PO-5001"
+    po_dir.mkdir(parents=True)
+    (po_dir / "PO-5001.pdf").write_bytes(b"%PDF-1.4 dummy po")
+    (po_dir / "RE_CAPS_011.pdf").write_bytes(b"%PDF-1.4 dummy inv")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["PO Number", "Month of Purchase", "Invoice Number", "Invoice Date", "Vendor", "QTY in (Kg)", "Purpose"])
+    ws.append(["PO-5001", "April", "RECAPUP/011", "2026-07-15", "RE CAP SYSTEM", "49", "Testing"])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    class MultiPageOcr:
+        def extract_text(self, file_path: Path) -> str:
+            if file_path.name == "PO-5001.pdf":
+                return "PURCHASE ORDER\nPO-5001"
+            return "Page 1 PO\n\n---\n\nPage 2 Eway\n\n---\n\nTAX INVOICE\nInvoice No: RECAPUP/011\nQty: 49"
+
+    class AllMatchComparator:
+        def compare(self, po_number: str, excel_params: dict[str, str], invoice_ocr_text: str):
+            assert "Purpose" not in excel_params
+            return [
+                ParameterComparisonResult(
+                    parameter_name=k, excel_value=v, invoice_value=v, status="MATCH", comment=""
+                )
+                for k, v in excel_params.items()
+            ]
+
+    result = run_matching_pipeline(
+        excel_bytes=buf.getvalue(),
+        po_column="PO Number",
+        parameter_columns=["Month of Purchase", "Invoice Number", "Invoice Date", "Vendor", "QTY in (Kg)"],
+        drive=LocalDriveConnector(tmp_path),
+        ocr_engine=MultiPageOcr(),
+        comparator=AllMatchComparator(),
+        month_column="Month of Purchase",
+        display_only_columns=["Purpose"],
+    )
+
+    assert result.matched_count == 1
+    assert result.summaries[0].invoice_file == "RE_CAPS_011.pdf"
+    assert result.summaries[0].parameter_display["Purpose"] == "Testing"
+    assert "Purpose" not in (result.summaries[0].parameter_statuses or {})
+
+    out_wb = openpyxl.load_workbook(io.BytesIO(result.annotated_excel_bytes))
+    out_ws = out_wb["Sheet1"]
+    # Purpose (col 7) must have NO fill color
+    assert out_ws.cell(row=2, column=7).fill.fill_type is None

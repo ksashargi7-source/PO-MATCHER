@@ -181,9 +181,25 @@ class LocalDriveConnector:
         if self._folder_index is None:
             self._folder_index = self._build_folder_index()
         po_folder = self._folder_index.get(_normalize_name(po_clean))
-        if po_folder is None:
-            return None, f"PO folder '{po_clean}' not found in Drive."
-        return po_folder, None
+        if po_folder is not None:
+            return po_folder, None
+
+        # Search across all <Month>/<Purchase Orders>/<PO> folders when no month is specified
+        for m_dir in sorted([e for e in self.root_path.iterdir() if e.is_dir()], key=lambda p: p.name.lower()):
+            po_root = next(
+                (e for e in m_dir.iterdir() if e.is_dir() and _is_purchase_orders_folder(e.name)),
+                None,
+            )
+            if po_root is None:
+                continue
+            po_folder = next(
+                (e for e in po_root.iterdir() if e.is_dir() and _normalize_name(e.name) == _normalize_name(po_clean)),
+                None,
+            )
+            if po_folder is not None:
+                return po_folder, None
+
+        return None, f"PO folder '{po_clean}' not found in Drive."
 
     def list_po_files(self, po_number: str, month: str | None = None) -> InvoiceLookupResult:
         """Locate the PO folder (via Month -> Purchase Orders -> PO Number) and return all supported files."""
@@ -311,7 +327,14 @@ class GoogleDriveConnector:
         while True:
             resp = (
                 service.files()
-                .list(q=query, fields="nextPageToken, files(id, name)", pageSize=1000, pageToken=page_token)
+                .list(
+                    q=query,
+                    fields="nextPageToken, files(id, name)",
+                    pageSize=1000,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
                 .execute()
             )
             folders.extend(resp.get("files", []))
@@ -329,7 +352,17 @@ class GoogleDriveConnector:
             f"'{parent_id}' in parents and "
             "mimeType != 'application/vnd.google-apps.folder' and trashed = false"
         )
-        resp = service.files().list(q=query, fields="files(id, name)", pageSize=200).execute()
+        resp = (
+            service.files()
+            .list(
+                q=query,
+                fields="files(id, name)",
+                pageSize=200,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute()
+        )
         files = resp.get("files", [])
         self._files_cache[parent_id] = files
         return files
@@ -342,7 +375,7 @@ class GoogleDriveConnector:
 
         safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix)
         local_dest = self._temp_dir / f"{safe_prefix}_{file_id}_{filename}"
-        request = service.files().get_media(fileId=file_id)
+        request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
         with io.FileIO(local_dest, "wb") as fh:
             downloader = MediaIoBaseDownload(fh, request)
             done = False
@@ -386,9 +419,26 @@ class GoogleDriveConnector:
             (f for f in folders if _normalize_name(f["name"]) == _normalize_name(po_clean)),
             None,
         )
-        if target_folder is None:
-            return None, f"PO folder '{po_clean}' not found in Google Drive."
-        return target_folder, None
+        if target_folder is not None:
+            return target_folder, None
+
+        for m_dir in folders:
+            month_subfolders = self._list_subfolders(m_dir["id"])
+            po_root = next(
+                (f for f in month_subfolders if _is_purchase_orders_folder(f["name"])),
+                None,
+            )
+            if po_root is None:
+                continue
+            po_folders = self._list_subfolders(po_root["id"])
+            target_folder = next(
+                (f for f in po_folders if _normalize_name(f["name"]) == _normalize_name(po_clean)),
+                None,
+            )
+            if target_folder is not None:
+                return target_folder, None
+
+        return None, f"PO folder '{po_clean}' not found in Google Drive."
 
     def list_po_files(self, po_number: str, month: str | None = None) -> InvoiceLookupResult:
         """Locate the PO folder (via Month -> Purchase Orders -> PO Number) and download all supported files."""

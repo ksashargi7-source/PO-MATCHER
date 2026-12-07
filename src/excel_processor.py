@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 import io
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import openpyxl
@@ -24,6 +24,7 @@ class ExcelRowData:
     parameters: dict[str, str]
     is_already_green: bool = False
     had_prior_issue: bool = False
+    extra_values: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -133,6 +134,7 @@ def read_excel_rows(
     po_column: str,
     parameter_columns: list[str],
     sheet_name: str | None = None,
+    extra_columns: list[str] | None = None,
 ) -> tuple[list[ExcelRowData], str]:
     """Read PO numbers and target parameter values from each row of the Excel sheet."""
     wb = openpyxl.load_workbook(io.BytesIO(excel_bytes), data_only=True)
@@ -178,8 +180,13 @@ def read_excel_rows(
             param: _read_cell_str(row_idx, header_map[param])
             for param in parameter_columns
         }
+        extra_vals = {
+            col: _read_cell_str(row_idx, header_map[col])
+            for col in (extra_columns or [])
+            if col in header_map
+        }
         # Skip completely blank trailing rows
-        if not po_val and all(v == "" for v in param_vals.values()):
+        if not po_val and all(v == "" for v in param_vals.values()) and all(v == "" for v in extra_vals.values()):
             continue
 
         row_cells = [ws.cell(row=row_idx, column=header_map[po_column])] + [
@@ -197,6 +204,7 @@ def read_excel_rows(
                 parameters=param_vals,
                 is_already_green=is_already_green,
                 had_prior_issue=had_prior_issue,
+                extra_values=extra_vals,
             )
         )
 

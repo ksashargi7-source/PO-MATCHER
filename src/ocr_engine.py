@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 from pathlib import Path
 from typing import Protocol
@@ -66,6 +67,11 @@ class Chandra2OcrEngine:
         if self.method == "pymupdf_fallback":
             return self._extract_with_pymupdf(file_path)
 
+        # Fast & exact path for digital PDFs: use embedded PyMuPDF text when present,
+        # and run Gemini Vision / backup OCR only for scanned/image pages.
+        if file_path.suffix.lower() == ".pdf" and self.method == "gemini_vision":
+            return self._extract_pdf_hybrid_gemini(file_path)
+
         images = _load_images(file_path)
         if not images:
             return ""
@@ -83,6 +89,79 @@ class Chandra2OcrEngine:
             f"Unsupported CHANDRA_OCR_METHOD '{self.method}'. "
             "Use 'hf', 'vllm', 'gemini_vision', 'minimines_ocr', 'transformers', or 'pymupdf_fallback'."
         )
+
+    def extract_first_page_text(self, file_path: Path) -> str:
+        """Fast Page-1 text extraction (digital PyMuPDF first, Vision only if scanned)."""
+        if file_path.suffix.lower() == ".pdf":
+            import pymupdf
+
+            with pymupdf.open(file_path) as doc:
+                if len(doc) == 0:
+                    return ""
+                page = doc[0]
+                raw_text = page.get_text("text").strip()
+                has_images = len(page.get_images()) > 0
+                has_invoice_kw = any(
+                    k in raw_text.lower()
+                    for k in ("invoice", "gst", "total", "qty", "quantity", "rate", "tax", "bill", "po")
+                )
+                if len(raw_text) >= 300 or (len(raw_text) >= 150 and (not has_images or has_invoice_kw)):
+                    return raw_text
+                if self.method == "pymupdf_fallback":
+                    return raw_text
+                pix = page.get_pixmap(dpi=160)
+                mode = "RGBA" if pix.alpha else "RGB"
+                img = Image.frombytes(mode, [pix.width, pix.height], pix.samples)
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                if self.method == "gemini_vision":
+                    ocr_txt = self._extract_with_gemini_vision([img]).strip()
+                    return f"{ocr_txt}\n{raw_text}".strip() if raw_text and raw_text not in ocr_txt else (ocr_txt or raw_text)
+        return self.extract_text(file_path)
+
+    def _extract_pdf_hybrid_gemini(self, pdf_path: Path) -> str:
+        """Use exact PyMuPDF text for digital pages and Gemini Vision only for scanned pages."""
+        import pymupdf
+
+        pages_text: list[str] = []
+        scanned_images: list[tuple[int, Image.Image, str]] = []
+
+        with pymupdf.open(pdf_path) as doc:
+            for idx, page in enumerate(doc):
+                raw_text = page.get_text("text").strip()
+                has_images = len(page.get_images()) > 0
+                has_invoice_kw = any(
+                    k in raw_text.lower()
+                    for k in ("invoice", "gst", "total", "qty", "quantity", "rate", "tax", "bill", "po")
+                )
+                is_digital = (
+                    len(raw_text) >= 300
+                    or (len(raw_text) >= 150 and (not has_images or has_invoice_kw))
+                )
+                if is_digital:
+                    pages_text.append(raw_text)
+                else:
+                    pix = page.get_pixmap(dpi=180)
+                    mode = "RGBA" if pix.alpha else "RGB"
+                    img = Image.frombytes(mode, [pix.width, pix.height], pix.samples)
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
+                    pages_text.append("")
+                    scanned_images.append((idx, img, raw_text))
+
+        if scanned_images:
+            def _ocr_one(item: tuple[int, Image.Image, str]) -> tuple[int, str]:
+                p_idx, img, fallback_raw = item
+                ocr_txt = self._extract_with_gemini_vision([img]).strip()
+                if fallback_raw and fallback_raw not in ocr_txt:
+                    ocr_txt = f"{ocr_txt}\n{fallback_raw}".strip() if ocr_txt else fallback_raw
+                return p_idx, ocr_txt
+
+            with ThreadPoolExecutor(max_workers=min(4, len(scanned_images))) as pool:
+                for p_idx, ocr_txt in pool.map(_ocr_one, scanned_images):
+                    pages_text[p_idx] = ocr_txt
+
+        return "\n\n---\n\n".join(t for t in pages_text if t)
 
     def _extract_with_minimines_ocr(self, images: list[Image.Image]) -> str:
         """Extract text from invoice page images via the remote RapidOCR service (ocr.m-mines.in)."""

@@ -71,10 +71,11 @@ class GeminiInvoiceComparator:
             for name, val in excel_params.items()
         )
         hsn_instruction = (
-            f"Target Line-Item HSN Code: {hsn_code}\n"
-            "IMPORTANT: If this Tax Invoice contains multiple line items/products, match Material/Item, "
-            "Quantity, Rate, Taxable Value, and line-item values ONLY against the line item row that has "
-            f"HSN/SAC code '{hsn_code}'.\n\n"
+            f"Target Line-Item HSN/SAC Code (PRIMARY KEY): {hsn_code}\n"
+            "IMPORTANT: If this Tax Invoice contains multiple line items/products, you MUST use HSN/SAC Code "
+            f"'{hsn_code}' as the PRIMARY KEY to identify the target line item row in the invoice table. "
+            "Compare Quantity, Rate, Material/Item, Taxable Value, and line-item values ONLY from the row matching "
+            f"HSN/SAC '{hsn_code}' — do NOT use any other HSN row on the invoice.\n\n"
             if hsn_code
             else "\n"
         )

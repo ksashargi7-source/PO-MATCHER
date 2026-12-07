@@ -225,12 +225,24 @@ def _extract_drive_folder_id(raw: str) -> str:
     return val
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _load_db_settings_cached(db_url: str) -> dict[str, str]:
+    """Fetch persisted admin settings with 60s cache to keep UI clicks instant."""
+    return DatabaseStore(db_url).get_settings()
+
+
+@st.cache_data(show_spinner=False)
+def _cached_read_excel_headers(excel_bytes: bytes) -> tuple[list[str], str]:
+    """Cache Excel header detection so dropdown clicks do not re-parse the workbook."""
+    return read_excel_headers(excel_bytes)
+
+
 def _apply_db_settings(cfg: AppConfig) -> None:
     """Overlay persisted admin settings from the database onto AppConfig."""
     if not cfg.database_url:
         return
     try:
-        saved = DatabaseStore(cfg.database_url).get_settings()
+        saved = _load_db_settings_cached(cfg.database_url)
     except Exception:
         return
 
@@ -348,58 +360,82 @@ with tab_audit:
 
     if uploaded_file is not None:
         excel_bytes = uploaded_file.getvalue()
-        headers, sheet_name = read_excel_headers(excel_bytes)
+        headers, sheet_name = _cached_read_excel_headers(excel_bytes)
 
         if not headers:
             st.error("No column headers found in the first row of the uploaded Excel file.")
         else:
             st.success(f"Loaded **{uploaded_file.name}**")
 
-            col1, col2, col3, col4 = st.columns([1, 1, 1, 2])
-            with col1:
-                month_options = ["(None)"] + headers
-                default_month_idx = next(
-                    (i for i, h in enumerate(month_options) if "month" in h.lower()),
-                    0,
+            month_col_area, _ = st.columns([1.6, 2.4])
+            with month_col_area:
+                month_names = [
+                    "April",
+                    "May",
+                    "June",
+                    "July",
+                    "August",
+                    "September",
+                    "October",
+                    "November",
+                    "December",
+                    "January",
+                    "February",
+                    "March",
+                ]
+                selected_drive_months = st.multiselect(
+                    "Month Name (Drive Folder — unselect all to fetch & match all data)",
+                    options=month_names,
+                    default=[],
+                    help="Select specific month(s) to check, or leave empty (no month selected) to fetch and match all data across all months.",
                 )
-                selected_month = st.selectbox(
-                    "Step 2 — Month Column",
-                    options=month_options,
-                    index=default_month_idx,
-                )
-                month_column = None if selected_month == "(None)" else selected_month
+            month_column = next((h for h in headers if "month" in h.lower()), None)
 
-            with col2:
+            col1, col2, col3 = st.columns([1, 1, 2])
+            with col1:
                 default_po_idx = next(
                     (i for i, h in enumerate(headers) if "po" in h.lower()),
                     0,
                 )
                 po_column = st.selectbox(
-                    "Step 3 — PO Number (Key)",
+                    "Step 2 — PO Number (Key)",
                     options=headers,
                     index=default_po_idx,
                 )
 
-            with col3:
+            with col2:
                 hsn_options = ["(None)"] + [h for h in headers if h != po_column]
                 default_hsn_idx = next(
-                    (i for i, h in enumerate(hsn_options) if "hsn" in h.lower()),
+                    (i for i, h in enumerate(hsn_options) if "hsn" in h.lower() or "sac" in h.lower()),
                     0,
                 )
                 selected_hsn = st.selectbox(
-                    "HSN Code (Line-Item Key)",
+                    "HSN Code (Primary Key for Multi-Item)",
                     options=hsn_options,
                     index=default_hsn_idx,
+                    help="When a PO/Tax Invoice has multiple items, HSN Code is used as the primary key to match each item (Part A, Part B, ...) and detect duplicates.",
                 )
                 hsn_column = None if selected_hsn == "(None)" else selected_hsn
 
-            with col4:
+            with col3:
                 remaining_cols = [h for h in headers if h != po_column]
+
+                def _is_default_5_param(col_name: str) -> bool:
+                    low = col_name.lower()
+                    return (
+                        ("invoice" in low and ("no" in low or "num" in low or "date" in low))
+                        or ("vendor" in low or "supplier" in low)
+                        or ("qty" in low or "quantity" in low)
+                        or ("month" in low)
+                    )
+
+                default_5_params = [h for h in remaining_cols if _is_default_5_param(h)] or remaining_cols[:5]
                 parameter_columns = st.multiselect(
-                    "Step 4 — Parameters to Compare",
+                    "Step 3 — Parameters to Compare (Default: 5 Core Parameters)",
                     options=remaining_cols,
-                    default=remaining_cols,
+                    default=default_5_params,
                 )
+                display_only_columns = [h for h in remaining_cols if h not in parameter_columns]
 
             job = st.session_state.get("audit_job")
             is_running = bool(job and job.get("running"))
@@ -450,6 +486,7 @@ with tab_audit:
                         "result": None,
                         "error": None,
                         "parameter_columns": list(parameter_columns),
+                        "display_columns": list(remaining_cols),
                         "output_name": f"{Path(uploaded_file.name).stem}_matched.xlsx",
                         "original_filename": uploaded_file.name,
                     }
@@ -475,7 +512,9 @@ with tab_audit:
                                 ocr_engine=ocr_engine,
                                 comparator=comparator,
                                 month_column=month_column,
+                                selected_months=list(selected_drive_months),
                                 hsn_column=hsn_column,
+                                display_only_columns=list(display_only_columns),
                                 sheet_name=sheet_name,
                                 comment_author=config.comment_author,
                                 progress_callback=on_progress,
@@ -547,6 +586,7 @@ with tab_audit:
             return
 
         param_cols: list[str] = list(job.get("parameter_columns") or [])
+        display_cols: list[str] = list(job.get("display_columns") or param_cols)
         output_name = str(job.get("output_name") or "matched_output.xlsx")
 
         st.subheader("Audit Summary")
@@ -567,7 +607,7 @@ with tab_audit:
                 "Status": s.overall_status,
                 "Tax Invoice File": s.invoice_file or "-",
             }
-            for p in param_cols:
+            for p in display_cols:
                 rec[p] = (s.parameter_display or {}).get(p, "-")
             rec["Details"] = s.details
             summary_records.append(rec)
@@ -786,6 +826,7 @@ with tab_users:
                             st.stop()
 
                     user_db.set_settings(updates)
+                    _load_db_settings_cached.clear()
                     st.session_state["drive_folders_cache"] = None
                     st.success("Integration settings saved and applied.")
                     st.rerun()

@@ -9,7 +9,7 @@ import threading
 from typing import Callable
 
 from src.config import ExcelColors
-from src.drive_connector import DriveConnector
+from src.drive_connector import DriveConnector, _month_search_terms
 from src.excel_processor import (
     CellAnnotation,
     apply_annotations_to_excel,
@@ -64,24 +64,56 @@ def run_matching_pipeline(
     ocr_engine: OcrEngine,
     comparator: InvoiceComparator,
     month_column: str | None = None,
+    fixed_month: str | None = None,
+    selected_months: list[str] | None = None,
     hsn_column: str | None = None,
+    display_only_columns: list[str] | None = None,
     sheet_name: str | None = None,
     comment_author: str = "PO Matcher AI",
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> PipelineResult:
     """Execute the Month/Purchase Orders/PO Drive -> OCR -> Gemini -> Excel pipeline."""
-    read_params = list(parameter_columns)
-    if month_column and month_column not in read_params:
-        read_params.append(month_column)
-    if hsn_column and hsn_column not in read_params:
-        read_params.append(hsn_column)
+    display_only = [c for c in (display_only_columns or []) if c not in parameter_columns]
+    extra_cols = list(display_only)
+    if month_column and month_column not in parameter_columns and month_column not in extra_cols:
+        extra_cols.append(month_column)
+    if hsn_column and hsn_column not in parameter_columns and hsn_column not in extra_cols:
+        extra_cols.append(hsn_column)
 
     rows, resolved_sheet = read_excel_rows(
         excel_bytes=excel_bytes,
         po_column=po_column,
-        parameter_columns=read_params,
+        parameter_columns=parameter_columns,
         sheet_name=sheet_name,
+        extra_columns=extra_cols,
     )
+
+    def _get_col(r_obj: object, col_name: str | None) -> str:
+        if not col_name:
+            return ""
+        if col_name in r_obj.parameters:
+            return r_obj.parameters.get(col_name, "")
+        return r_obj.extra_values.get(col_name, "")
+
+    active_months = [m.strip() for m in (selected_months or []) if m and m.strip()]
+    if fixed_month and fixed_month.strip() and fixed_month.strip() not in active_months:
+        active_months.append(fixed_month.strip())
+
+    if active_months and month_column:
+        selected_terms = {_month_search_terms(m)[0] for m in active_months if _month_search_terms(m)[0]}
+        filtered_rows = []
+        for r in rows:
+            rm = _get_col(r, month_column).strip()
+            rm_full = _month_search_terms(rm)[0] if rm else ""
+            if not rm or (rm_full and rm_full in selected_terms):
+                filtered_rows.append(r)
+        rows = filtered_rows
+
+    def _base_display(r_obj: object) -> dict[str, str]:
+        disp = {p: (_format_plain_number(r_obj.parameters.get(p, "")) or "-") for p in parameter_columns}
+        for col in display_only:
+            disp[col] = _format_plain_number(r_obj.extra_values.get(col, "")) or "-"
+        return disp
 
     annotations: list[CellAnnotation] = []
     summaries: list[RowMatchSummary] = []
@@ -94,7 +126,7 @@ def run_matching_pipeline(
     distinct_hsns_per_po: dict[str, set[str]] = {}
     for r in rows:
         pk = r.po_number.strip().lower()
-        hv = r.parameters.get(hsn_column, "").strip() if hsn_column else ""
+        hv = _get_col(r, hsn_column).strip()
         hk = re.sub(r"\.0+$", "", re.sub(r"\s+", "", hv)).lower()
         if pk:
             distinct_hsns_per_po.setdefault(pk, set()).add(hk)
@@ -116,7 +148,7 @@ def run_matching_pipeline(
             progress_callback(idx, total, f"Fetching PO '{row.po_number or '<empty>'}' (row {row.row_index})...")
 
         po_key = row.po_number.strip().lower()
-        hsn_val = row.parameters.get(hsn_column, "").strip() if hsn_column else ""
+        hsn_val = _get_col(row, hsn_column).strip()
         hsn_key = re.sub(r"\.0+$", "", re.sub(r"\s+", "", hsn_val)).lower()
         composite_key = (po_key, hsn_key)
 
@@ -137,9 +169,25 @@ def run_matching_pipeline(
             prepared.append((idx, row, (None, hsn_val, part_label), "ALREADY_GREEN"))
             continue
 
-        month_val = row.parameters.get(month_column, "").strip() if month_column else None
+        excel_month = _get_col(row, month_column).strip() if month_column else ""
+        month_val = (
+            excel_month
+            or (active_months[0] if len(active_months) == 1 else None)
+        )
         if hasattr(drive, "list_po_files"):
-            lookup = drive.list_po_files(row.po_number, month=month_val)
+            if month_val:
+                lookup = drive.list_po_files(row.po_number, month=month_val)
+            elif len(active_months) > 1:
+                lookup = None
+                for m_cand in active_months:
+                    cand_res = drive.list_po_files(row.po_number, month=m_cand)
+                    if cand_res.po_folder_found:
+                        lookup = cand_res
+                        break
+                    if lookup is None:
+                        lookup = cand_res
+            else:
+                lookup = drive.list_po_files(row.po_number, month=None)
         else:
             lookup = drive.find_tax_invoice(row.po_number)
 
@@ -170,9 +218,26 @@ def run_matching_pipeline(
 
         best_score = 0
         selected_name: str | None = None
+        selected_path = None
         selected_text: str = ""
 
-        for fname, fpath in _candidates:
+        # Prioritize files whose names look like invoices, and push E-Way / PO copy files last
+        po_norm_name = re.sub(r"[^a-z0-9]", "", _row.po_number.lower())
+
+        def _file_priority(item_f: tuple[str, object]) -> tuple[int, str]:
+            low = item_f[0].lower()
+            stem_norm = re.sub(r"[^a-z0-9]", "", low.rsplit(".", 1)[0])
+            if "tax" in low and "inv" in low:
+                return (0, low)
+            if "inv" in low:
+                return (1, low)
+            if "eway" in low or "e-way" in low or "weigh" in low or (po_norm_name and stem_norm == po_norm_name):
+                return (3, low)
+            return (2, low)
+
+        ordered_candidates = sorted(_candidates, key=_file_priority)
+
+        for fname, fpath in ordered_candidates:
             cache_key = str(fpath)
             with ocr_cache_lock:
                 text = ocr_cache.get(cache_key)
@@ -184,15 +249,20 @@ def run_matching_pipeline(
 
             has_heading = bool(re.search(r"\btax\s+invoice\b", text, re.IGNORECASE))
             has_inv_num = bool(inv_norm and inv_norm in re.sub(r"[^a-z0-9]", "", text.lower()))
-            score = (2 if has_heading else 0) + (1 if has_inv_num else 0)
+            is_po_copy = (
+                bool(po_norm_name and po_norm_name == re.sub(r"[^a-z0-9]", "", fname.lower().rsplit(".", 1)[0]))
+                and not has_heading
+            )
+            score = (4 if has_heading else 0) + (2 if has_inv_num else 0) - (2 if is_po_copy else 0)
             if score > best_score:
                 best_score = score
                 selected_name = fname
+                selected_path = fpath
                 selected_text = text
-                if score == 3:
+                if has_heading and has_inv_num:
                     break
 
-        if best_score == 0 or selected_name is None:
+        if best_score <= 0 or selected_name is None or selected_path is None:
             reason = (
                 f"No file containing 'TAX INVOICE' heading or Invoice Number found inside PO folder for '{_row.po_number}'."
             )
@@ -217,6 +287,8 @@ def run_matching_pipeline(
     if ready_items:
         completed_ai = 0
         total_ai = len(ready_items)
+        if progress_callback:
+            progress_callback(0, total_ai, f"Scanning PO files & auditing {total_ai} Tax Invoices...")
         with ThreadPoolExecutor(max_workers=min(4, total_ai)) as executor:
             futures = {executor.submit(_process_ready_row, item): item for item in ready_items}
             for future in as_completed(futures):
@@ -256,7 +328,7 @@ def run_matching_pipeline(
                     invoice_file=None,
                     details=dup_reason,
                     parameter_statuses={},
-                    parameter_display={p: (_format_plain_number(row.parameters.get(p, "")) or "-") for p in parameter_columns},
+                    parameter_display=_base_display(row),
                 )
             )
             continue
@@ -274,7 +346,7 @@ def run_matching_pipeline(
                     invoice_file="(Already Verified)",
                     details="Already matched in uploaded file (skipped re-check).",
                     parameter_statuses={p: "MATCH" for p in parameter_columns},
-                    parameter_display={p: (_format_plain_number(row.parameters.get(p, "")) or "-") for p in parameter_columns},
+                    parameter_display=_base_display(row),
                 )
             )
             continue
@@ -299,7 +371,7 @@ def run_matching_pipeline(
                     invoice_file=None,
                     details=reason,
                     parameter_statuses={},
-                    parameter_display={p: (_format_plain_number(row.parameters.get(p, "")) or "-") for p in parameter_columns},
+                    parameter_display=_base_display(row),
                 )
             )
             continue
@@ -324,7 +396,7 @@ def run_matching_pipeline(
                     invoice_file=None,
                     details=reason,
                     parameter_statuses={},
-                    parameter_display={p: (_format_plain_number(row.parameters.get(p, "")) or "-") for p in parameter_columns},
+                    parameter_display=_base_display(row),
                 )
             )
             continue
@@ -333,7 +405,7 @@ def run_matching_pipeline(
         row_has_issue = False
         issue_notes: list[str] = []
         param_statuses: dict[str, str] = {}
-        param_display: dict[str, str] = {}
+        param_display: dict[str, str] = _base_display(row)
 
         for param_name in parameter_columns:
             excel_val = row.parameters.get(param_name, "")
