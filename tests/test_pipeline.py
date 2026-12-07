@@ -206,3 +206,142 @@ def test_duplicate_po_number_flagged(tmp_path: Path) -> None:
     out_ws = out_wb["Sheet1"]
     assert out_ws.cell(row=3, column=1).fill.start_color.rgb.endswith(ExcelColors.YELLOW)
     assert "duplicate po number" in out_ws.cell(row=3, column=1).comment.text.lower()
+
+
+def test_reupload_skips_green_and_borders_fixed_po(tmp_path: Path) -> None:
+    (tmp_path / "PO-1001").mkdir()
+    (tmp_path / "PO-1001" / "Tax Invoice.pdf").write_bytes(b"%PDF-1.4 dummy")
+    (tmp_path / "PO-1002").mkdir()
+    (tmp_path / "PO-1002" / "Tax Invoice.pdf").write_bytes(b"%PDF-1.4 dummy")
+
+    # Build an already-annotated workbook: Row 2 (PO-1001) is Green, Row 3 (PO-1002) had Red on col 6
+    from openpyxl.comments import Comment
+    from openpyxl.styles import PatternFill
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["PO Number", "Invoice Number", "Invoice Date", "Vendor Name", "Tax Amount", "Total Amount"])
+    ws.append(["PO-1001", "INV-1001", "2026-11-10", "Alpha Corp", "180", "1180"])
+    ws.append(["PO-1002", "INV-1002", "2026-11-12", "Beta Ltd", "100", "2000"])
+
+    green_fill = PatternFill(start_color=ExcelColors.GREEN, end_color=ExcelColors.GREEN, fill_type="solid")
+    red_fill = PatternFill(start_color=ExcelColors.RED, end_color=ExcelColors.RED, fill_type="solid")
+    for c in range(1, 7):
+        ws.cell(row=2, column=c).fill = green_fill
+    for c in range(2, 6):
+        ws.cell(row=3, column=c).fill = green_fill
+    ws.cell(row=3, column=6).fill = red_fill
+    ws.cell(row=3, column=6).comment = Comment("Old mismatch", "PO Matcher AI")
+
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    class CountingOcr:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def extract_text(self, file_path: Path) -> str:
+            self.calls.append(str(file_path))
+            return "TAX INVOICE\nInvoice Number: INV-1002"
+
+    class AllMatchComparator:
+        def compare(self, po_number: str, excel_params: dict[str, str], invoice_ocr_text: str):
+            return [
+                ParameterComparisonResult(
+                    parameter_name=k, excel_value=v, invoice_value=v, status="MATCH", comment=""
+                )
+                for k, v in excel_params.items()
+            ]
+
+    ocr = CountingOcr()
+    result = run_matching_pipeline(
+        excel_bytes=buf.getvalue(),
+        po_column="PO Number",
+        parameter_columns=["Invoice Number", "Invoice Date", "Vendor Name", "Tax Amount", "Total Amount"],
+        drive=LocalDriveConnector(tmp_path),
+        ocr_engine=ocr,
+        comparator=AllMatchComparator(),
+    )
+
+    # Row 2 (PO-1001) was skipped; only Row 3 (PO-1002) triggered OCR
+    assert len(ocr.calls) == 1
+    assert "PO-1002" in ocr.calls[0]
+    assert result.matched_count == 2
+
+    out_wb = openpyxl.load_workbook(io.BytesIO(result.annotated_excel_bytes))
+    out_ws = out_wb["Sheet1"]
+    # PO-1002 entire row now has Green fill, dark-green medium border, and "Mismatch corrected" comment on PO
+    assert result.summaries[1].overall_status == "FIXED_MATCHED"
+    for c in range(1, 7):
+        assert out_ws.cell(row=3, column=c).fill.start_color.rgb.endswith(ExcelColors.GREEN)
+        assert out_ws.cell(row=3, column=c).border.left.style == "medium"
+        assert out_ws.cell(row=3, column=c).border.left.color.rgb.endswith("006100")
+    assert "corrected" in out_ws.cell(row=3, column=1).comment.text.lower()
+    # Old Red comment on col 6 was cleared
+    assert out_ws.cell(row=3, column=6).comment is None
+
+
+def test_month_purchase_orders_random_filename_and_hsn_parts(tmp_path: Path) -> None:
+    # Drive structure: <root>/April/Purchase Orders/PO-3001/<random filenames>
+    po_dir = tmp_path / "April" / "Purchase Orders" / "PO-3001"
+    po_dir.mkdir(parents=True)
+    (po_dir / "po_copy_88.pdf").write_bytes(b"%PDF-1.4 dummy")
+    (po_dir / "weighbridge_slip.pdf").write_bytes(b"%PDF-1.4 dummy")
+    (po_dir / "doc_random_991.pdf").write_bytes(b"%PDF-1.4 dummy")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    headers = ["Month", "PO Number", "HSN", "Invoice Number", "Material", "Quantity", "Rate"]
+    ws.append(headers)
+    ws.append(["April", "PO-3001", "85491900", "INV-3001", "Black Mass", "500", "750"])
+    ws.append(["April", "PO-3001", "76020010", "INV-3001", "Aluminium Scrap", "200", "210"])
+    ws.append(["April", "PO-3001", "76020010", "INV-3001", "Aluminium Scrap", "200", "210"])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    class RandomFilesOcr:
+        def extract_text(self, file_path: Path) -> str:
+            if file_path.name == "po_copy_88.pdf":
+                return "PURCHASE ORDER\nPO-3001"
+            if file_path.name == "weighbridge_slip.pdf":
+                return "WEIGHBRIDGE SLIP\nGross Weight: 700 Kg"
+            if file_path.name == "doc_random_991.pdf":
+                return "TAX INVOICE\nInvoice Number: INV-3001\nHSN 85491900 Black Mass\nHSN 76020010 Aluminium Scrap"
+            return ""
+
+    class HsnComparator:
+        def __init__(self) -> None:
+            self.seen_hsns: list[str | None] = []
+
+        def compare(self, po_number: str, excel_params: dict[str, str], invoice_ocr_text: str, hsn_code: str | None = None):
+            self.seen_hsns.append(hsn_code)
+            return [
+                ParameterComparisonResult(
+                    parameter_name=k, excel_value=v, invoice_value=v, status="MATCH", comment=""
+                )
+                for k, v in excel_params.items()
+            ]
+
+    comp = HsnComparator()
+    result = run_matching_pipeline(
+        excel_bytes=buf.getvalue(),
+        po_column="PO Number",
+        parameter_columns=["Invoice Number", "Material", "Quantity", "Rate"],
+        drive=LocalDriveConnector(tmp_path),
+        ocr_engine=RandomFilesOcr(),
+        comparator=comp,
+        month_column="Month",
+        hsn_column="HSN",
+    )
+
+    assert result.total_rows == 3
+    assert result.matched_count == 2
+    assert result.duplicate_count == 1
+    assert comp.seen_hsns == ["85491900", "76020010"]
+    assert result.summaries[0].po_number == "PO-3001 (Part A)"
+    assert result.summaries[0].invoice_file == "doc_random_991.pdf"
+    assert result.summaries[1].po_number == "PO-3001 (Part B)"
+    assert result.summaries[1].invoice_file == "doc_random_991.pdf"
+    assert result.summaries[2].overall_status == "DUPLICATE_PO"

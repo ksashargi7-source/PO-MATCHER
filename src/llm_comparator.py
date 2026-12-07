@@ -42,6 +42,7 @@ class InvoiceComparator(Protocol):
         po_number: str,
         excel_params: dict[str, str],
         invoice_ocr_text: str,
+        hsn_code: str | None = None,
     ) -> list[ParameterComparisonResult]:
         """Compare Excel parameter values against extracted Tax Invoice text."""
         ...
@@ -59,14 +60,28 @@ class GeminiInvoiceComparator:
         self._model = model
 
     @staticmethod
-    def _build_prompt(po_number: str, excel_params: dict[str, str], invoice_section: str) -> str:
+    def _build_prompt(
+        po_number: str,
+        excel_params: dict[str, str],
+        invoice_section: str,
+        hsn_code: str | None = None,
+    ) -> str:
         params_block = "\n".join(
             f"- {name}: {val if val != '' else '<EMPTY IN EXCEL>'}"
             for name, val in excel_params.items()
         )
+        hsn_instruction = (
+            f"Target Line-Item HSN Code: {hsn_code}\n"
+            "IMPORTANT: If this Tax Invoice contains multiple line items/products, match Material/Item, "
+            "Quantity, Rate, Taxable Value, and line-item values ONLY against the line item row that has "
+            f"HSN/SAC code '{hsn_code}'.\n\n"
+            if hsn_code
+            else "\n"
+        )
         return (
             "You are a precise financial document auditor.\n"
-            f"PO Number: {po_number}\n\n"
+            f"PO Number: {po_number}\n"
+            f"{hsn_instruction}"
             "Compare the following parameters from the Excel sheet against the Tax Invoice.\n"
             "Rules:\n"
             "1. Return one result per parameter using the exact same parameter_name.\n"
@@ -119,11 +134,13 @@ class GeminiInvoiceComparator:
         po_number: str,
         excel_params: dict[str, str],
         invoice_ocr_text: str,
+        hsn_code: str | None = None,
     ) -> list[ParameterComparisonResult]:
         prompt = self._build_prompt(
             po_number=po_number,
             excel_params=excel_params,
             invoice_section=f"Tax Invoice OCR Text:\n{invoice_ocr_text}",
+            hsn_code=hsn_code,
         )
         return self._run_comparison(prompt)
 
@@ -132,11 +149,13 @@ class GeminiInvoiceComparator:
         po_number: str,
         excel_params: dict[str, str],
         images: list[object],
+        hsn_code: str | None = None,
     ) -> list[ParameterComparisonResult]:
         """Directly compare Excel parameters against scanned Tax Invoice page images in one call."""
         prompt = self._build_prompt(
             po_number=po_number,
             excel_params=excel_params,
             invoice_section="Read the attached Tax Invoice page image(s) carefully and compare all parameters.",
+            hsn_code=hsn_code,
         )
         return self._run_comparison([prompt, *images])

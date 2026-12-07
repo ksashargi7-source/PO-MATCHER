@@ -353,26 +353,50 @@ with tab_audit:
         if not headers:
             st.error("No column headers found in the first row of the uploaded Excel file.")
         else:
-            st.success(
-                f"Loaded **{uploaded_file.name}** · Sheet: `{sheet_name}` · {len(headers)} columns detected"
-            )
+            st.success(f"Loaded **{uploaded_file.name}**")
 
-            col1, col2 = st.columns([1, 2])
+            col1, col2, col3, col4 = st.columns([1, 1, 1, 2])
             with col1:
+                month_options = ["(None)"] + headers
+                default_month_idx = next(
+                    (i for i, h in enumerate(month_options) if "month" in h.lower()),
+                    0,
+                )
+                selected_month = st.selectbox(
+                    "Step 2 — Month Column",
+                    options=month_options,
+                    index=default_month_idx,
+                )
+                month_column = None if selected_month == "(None)" else selected_month
+
+            with col2:
                 default_po_idx = next(
                     (i for i, h in enumerate(headers) if "po" in h.lower()),
                     0,
                 )
                 po_column = st.selectbox(
-                    "Step 2 — PO Number Column",
+                    "Step 3 — PO Number (Key)",
                     options=headers,
                     index=default_po_idx,
                 )
 
-            with col2:
+            with col3:
+                hsn_options = ["(None)"] + [h for h in headers if h != po_column]
+                default_hsn_idx = next(
+                    (i for i, h in enumerate(hsn_options) if "hsn" in h.lower()),
+                    0,
+                )
+                selected_hsn = st.selectbox(
+                    "HSN Code (Line-Item Key)",
+                    options=hsn_options,
+                    index=default_hsn_idx,
+                )
+                hsn_column = None if selected_hsn == "(None)" else selected_hsn
+
+            with col4:
                 remaining_cols = [h for h in headers if h != po_column]
                 parameter_columns = st.multiselect(
-                    "Step 3 — Parameters to Compare",
+                    "Step 4 — Parameters to Compare",
                     options=remaining_cols,
                     default=remaining_cols,
                 )
@@ -450,6 +474,8 @@ with tab_audit:
                                 drive=drive,
                                 ocr_engine=ocr_engine,
                                 comparator=comparator,
+                                month_column=month_column,
+                                hsn_column=hsn_column,
                                 sheet_name=sheet_name,
                                 comment_author=config.comment_author,
                                 progress_callback=on_progress,
@@ -558,6 +584,10 @@ with tab_audit:
                         styles.append("background-color: #FFEB9C; color: #000000;")
                     else:
                         styles.append("")
+                elif status == "FIXED_MATCHED":
+                    styles.append(
+                        "background-color: #A7F3D0; color: #064E3B; font-weight: 600; border-top: 2px solid #047857; border-bottom: 2px solid #047857;"
+                    )
                 elif status == "MATCHED":
                     if col in ("PO Number", "Status", *param_cols):
                         styles.append("background-color: #C6EFCE; color: #000000;")

@@ -10,7 +10,7 @@ from typing import Any
 
 import openpyxl
 from openpyxl.comments import Comment
-from openpyxl.styles import PatternFill
+from openpyxl.styles import Border, PatternFill, Side
 
 from src.config import ExcelColors
 
@@ -22,6 +22,8 @@ class ExcelRowData:
     row_index: int  # 1-based Excel row number
     po_number: str
     parameters: dict[str, str]
+    is_already_green: bool = False
+    had_prior_issue: bool = False
 
 
 @dataclass
@@ -32,6 +34,8 @@ class CellAnnotation:
     column_name: str
     color_hex: str
     comment_text: str | None = None
+    clear_comment: bool = False
+    border_color_hex: str | None = None
 
 
 def _stringify_cell(value: Any, number_format: str | None = None) -> str:
@@ -123,6 +127,13 @@ def read_excel_rows(
                 val = _resolve_formula_value(ws, ws_formulas, raw)
         return _stringify_cell(val, c_val.number_format)
 
+    def _cell_rgb(cell: Any) -> str:
+        fill = getattr(cell, "fill", None)
+        if not fill or fill.fill_type != "solid":
+            return ""
+        rgb = getattr(fill.start_color, "rgb", "") or ""
+        return str(rgb).upper()
+
     rows: list[ExcelRowData] = []
     for row_idx in range(2, ws.max_row + 1):
         po_val = _read_cell_str(row_idx, header_map[po_column])
@@ -135,7 +146,24 @@ def read_excel_rows(
         # Skip completely blank trailing rows
         if not po_val and all(v == "" for v in param_vals.values()):
             continue
-        rows.append(ExcelRowData(row_index=row_idx, po_number=po_val, parameters=param_vals))
+
+        row_cells = [ws.cell(row=row_idx, column=header_map[po_column])] + [
+            ws.cell(row=row_idx, column=header_map[p]) for p in parameter_columns
+        ]
+        rgbs = [_cell_rgb(c) for c in row_cells]
+        is_already_green = bool(rgbs) and all(rgb.endswith(ExcelColors.GREEN) for rgb in rgbs)
+        had_prior_issue = any(
+            rgb.endswith(ExcelColors.RED) or rgb.endswith(ExcelColors.YELLOW) for rgb in rgbs
+        )
+        rows.append(
+            ExcelRowData(
+                row_index=row_idx,
+                po_number=po_val,
+                parameters=param_vals,
+                is_already_green=is_already_green,
+                had_prior_issue=had_prior_issue,
+            )
+        )
 
     return rows, ws.title
 
@@ -170,8 +198,13 @@ def apply_annotations_to_excel(
             ann.color_hex,
             PatternFill(start_color=ann.color_hex, end_color=ann.color_hex, fill_type="solid"),
         )
+        if ann.clear_comment:
+            cell.comment = None
         if ann.comment_text:
             cell.comment = Comment(text=ann.comment_text, author=comment_author)
+        if ann.border_color_hex:
+            side = Side(style="medium", color=ann.border_color_hex)
+            cell.border = Border(left=side, right=side, top=side, bottom=side)
 
     output = io.BytesIO()
     wb.save(output)

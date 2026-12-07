@@ -63,15 +63,23 @@ def run_matching_pipeline(
     drive: DriveConnector,
     ocr_engine: OcrEngine,
     comparator: InvoiceComparator,
+    month_column: str | None = None,
+    hsn_column: str | None = None,
     sheet_name: str | None = None,
     comment_author: str = "PO Matcher AI",
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> PipelineResult:
-    """Execute the full Drive -> Chandra 2 OCR -> Gemini 2.5 Flash Lite -> Excel pipeline."""
+    """Execute the Month/Purchase Orders/PO Drive -> OCR -> Gemini -> Excel pipeline."""
+    read_params = list(parameter_columns)
+    if month_column and month_column not in read_params:
+        read_params.append(month_column)
+    if hsn_column and hsn_column not in read_params:
+        read_params.append(hsn_column)
+
     rows, resolved_sheet = read_excel_rows(
         excel_bytes=excel_bytes,
         po_column=po_column,
-        parameter_columns=parameter_columns,
+        parameter_columns=read_params,
         sheet_name=sheet_name,
     )
 
@@ -79,7 +87,21 @@ def run_matching_pipeline(
     summaries: list[RowMatchSummary] = []
     ocr_cache: dict[str, str] = {}
     ocr_cache_lock = threading.Lock()
-    seen_po_rows: dict[str, int] = {}
+    seen_po_rows: dict[tuple[str, str], int] = {}
+    po_part_counts: dict[str, int] = {}
+
+    # Pre-count distinct HSNs per PO Number so multi-item invoices get (Part A), (Part B), etc.
+    distinct_hsns_per_po: dict[str, set[str]] = {}
+    for r in rows:
+        pk = r.po_number.strip().lower()
+        hv = r.parameters.get(hsn_column, "").strip() if hsn_column else ""
+        hk = re.sub(r"\.0+$", "", re.sub(r"\s+", "", hv)).lower()
+        if pk:
+            distinct_hsns_per_po.setdefault(pk, set()).add(hk)
+
+    inv_num_cols = [
+        p for p in parameter_columns if "invoice" in p.lower() and ("no" in p.lower() or "num" in p.lower())
+    ]
 
     matched_count = 0
     red_count = 0
@@ -94,67 +116,103 @@ def run_matching_pipeline(
             progress_callback(idx, total, f"Fetching PO '{row.po_number or '<empty>'}' (row {row.row_index})...")
 
         po_key = row.po_number.strip().lower()
-        if po_key and po_key in seen_po_rows:
-            prepared.append((idx, row, None, "DUPLICATE"))
+        hsn_val = row.parameters.get(hsn_column, "").strip() if hsn_column else ""
+        hsn_key = re.sub(r"\.0+$", "", re.sub(r"\s+", "", hsn_val)).lower()
+        composite_key = (po_key, hsn_key)
+
+        if po_key and composite_key in seen_po_rows:
+            prepared.append((idx, row, (seen_po_rows[composite_key], hsn_val, ""), "DUPLICATE"))
             continue
+
+        part_label = ""
         if po_key:
-            seen_po_rows[po_key] = row.row_index
+            seen_po_rows[composite_key] = row.row_index
+            part_num = po_part_counts.get(po_key, 0) + 1
+            po_part_counts[po_key] = part_num
+            if len(distinct_hsns_per_po.get(po_key, set())) > 1:
+                part_letter = chr(ord("A") + part_num - 1)
+                part_label = f" (Part {part_letter})"
 
-        lookup = drive.find_tax_invoice(row.po_number)
-        if not lookup.po_folder_found or not lookup.invoice_found or lookup.invoice_path is None:
-            prepared.append((idx, row, lookup, "MISSING"))
+        if row.is_already_green:
+            prepared.append((idx, row, (None, hsn_val, part_label), "ALREADY_GREEN"))
             continue
 
-        prepared.append((idx, row, lookup, "READY"))
+        month_val = row.parameters.get(month_column, "").strip() if month_column else None
+        if hasattr(drive, "list_po_files"):
+            lookup = drive.list_po_files(row.po_number, month=month_val)
+        else:
+            lookup = drive.find_tax_invoice(row.po_number)
 
-    # Phase 2: Run Gemini Vision / OCR + comparison concurrently across ready rows
-    use_direct_vision = (
-        getattr(ocr_engine, "method", "") == "gemini_vision"
-        and hasattr(comparator, "compare_images")
-    )
-    comparisons_by_idx: dict[int, list[object]] = {}
-    ready_items = [(idx, row, lookup) for idx, row, lookup, state in prepared if state == "READY"]
+        candidates = list(getattr(lookup, "candidate_files", []) or [])
+        if not candidates and lookup.invoice_found and lookup.invoice_path is not None:
+            candidates = [(lookup.invoice_name or lookup.invoice_path.name, lookup.invoice_path)]
 
-    def _process_ready_row(item: tuple[int, object, object]) -> tuple[int, list[object]]:
-        _idx, _row, _lookup = item
-        if use_direct_vision:
-            images = _load_images(_lookup.invoice_path)
-            if images:
-                try:
-                    return _idx, comparator.compare_images(
-                        po_number=_row.po_number,
-                        excel_params=_row.parameters,
-                        images=images,
-                    )
-                except Exception:
-                    if getattr(ocr_engine, "backup_ocr_url", "") and hasattr(ocr_engine, "_extract_with_minimines_ocr"):
-                        backup_text = ocr_engine._extract_with_minimines_ocr(images)
-                        return _idx, comparator.compare(
-                            po_number=_row.po_number,
-                            excel_params=_row.parameters,
-                            invoice_ocr_text=backup_text,
-                        )
-                    raise
-            return _idx, comparator.compare(
-                po_number=_row.po_number,
-                excel_params=_row.parameters,
-                invoice_ocr_text="",
-            )
+        if not lookup.po_folder_found or not candidates:
+            prepared.append((idx, row, (lookup, hsn_val, part_label), "MISSING"))
+            continue
 
-        cache_key = str(_lookup.invoice_path)
-        with ocr_cache_lock:
-            invoice_text = ocr_cache.get(cache_key)
-        if invoice_text is None:
-            extracted = ocr_engine.extract_text(_lookup.invoice_path)
+        prepared.append((idx, row, (candidates, hsn_val, part_label), "READY"))
+
+    # Phase 2: Scan random files in PO folder for TAX INVOICE / Invoice Number and run Gemini comparison concurrently
+    comparisons_by_idx: dict[int, tuple[str | None, str | None, list[object]]] = {}
+    ready_items = [(idx, row, meta) for idx, row, meta, state in prepared if state == "READY"]
+
+    def _process_ready_row(item: tuple[int, object, object]) -> tuple[int, tuple[str | None, str | None, list[object]]]:
+        _idx, _row, _meta = item
+        _candidates, _hsn_val, _ = _meta
+
+        inv_norm = ""
+        for col in inv_num_cols:
+            v = _row.parameters.get(col, "").strip()
+            if v:
+                inv_norm = re.sub(r"[^a-z0-9]", "", v.lower())
+                break
+
+        best_score = 0
+        selected_name: str | None = None
+        selected_text: str = ""
+
+        for fname, fpath in _candidates:
+            cache_key = str(fpath)
             with ocr_cache_lock:
-                ocr_cache[cache_key] = extracted
-                invoice_text = extracted
+                text = ocr_cache.get(cache_key)
+            if text is None:
+                extracted = ocr_engine.extract_text(fpath) or ""
+                with ocr_cache_lock:
+                    ocr_cache[cache_key] = extracted
+                    text = extracted
 
-        return _idx, comparator.compare(
-            po_number=_row.po_number,
-            excel_params=_row.parameters,
-            invoice_ocr_text=invoice_text,
-        )
+            has_heading = bool(re.search(r"\btax\s+invoice\b", text, re.IGNORECASE))
+            has_inv_num = bool(inv_norm and inv_norm in re.sub(r"[^a-z0-9]", "", text.lower()))
+            score = (2 if has_heading else 0) + (1 if has_inv_num else 0)
+            if score > best_score:
+                best_score = score
+                selected_name = fname
+                selected_text = text
+                if score == 3:
+                    break
+
+        if best_score == 0 or selected_name is None:
+            reason = (
+                f"No file containing 'TAX INVOICE' heading or Invoice Number found inside PO folder for '{_row.po_number}'."
+            )
+            return _idx, (None, reason, [])
+
+        row_compare_params = {p: _row.parameters.get(p, "") for p in parameter_columns}
+        if _hsn_val:
+            comps = comparator.compare(
+                po_number=_row.po_number,
+                excel_params=row_compare_params,
+                invoice_ocr_text=selected_text,
+                hsn_code=_hsn_val,
+            )
+        else:
+            comps = comparator.compare(
+                po_number=_row.po_number,
+                excel_params=row_compare_params,
+                invoice_ocr_text=selected_text,
+            )
+        return _idx, (selected_name, None, comps)
 
     if ready_items:
         completed_ai = 0
@@ -162,8 +220,8 @@ def run_matching_pipeline(
         with ThreadPoolExecutor(max_workers=min(4, total_ai)) as executor:
             futures = {executor.submit(_process_ready_row, item): item for item in ready_items}
             for future in as_completed(futures):
-                _idx, comps = future.result()
-                comparisons_by_idx[_idx] = comps
+                _idx, res_tuple = future.result()
+                comparisons_by_idx[_idx] = res_tuple
                 completed_ai += 1
                 if progress_callback:
                     progress_callback(
@@ -173,13 +231,15 @@ def run_matching_pipeline(
                     )
 
     # Phase 3: Assemble annotations and summaries in original Excel row order
-    seen_po_rows.clear()
-    for idx, row, lookup, state in prepared:
-        po_key = row.po_number.strip().lower()
+    for idx, row, meta, state in prepared:
         if state == "DUPLICATE":
+            first_row, hsn_val, _ = meta
             duplicate_count += 1
-            first_row = seen_po_rows[po_key]
-            dup_reason = f"Duplicate PO Number '{row.po_number}' (already appeared at row {first_row})."
+            dup_reason = (
+                f"Duplicate PO '{row.po_number}' & HSN '{hsn_val}' (already appeared at row {first_row})."
+                if hsn_val
+                else f"Duplicate PO Number '{row.po_number}' (already appeared at row {first_row})."
+            )
             annotations.append(
                 CellAnnotation(
                     row_index=row.row_index,
@@ -196,14 +256,31 @@ def run_matching_pipeline(
                     invoice_file=None,
                     details=dup_reason,
                     parameter_statuses={},
-                    parameter_display={p: (_format_plain_number(v) or "-") for p, v in row.parameters.items()},
+                    parameter_display={p: (_format_plain_number(row.parameters.get(p, "")) or "-") for p in parameter_columns},
                 )
             )
             continue
-        if po_key:
-            seen_po_rows[po_key] = row.row_index
+
+        _, hsn_val, part_label = meta
+        display_po_num = f"{row.po_number}{part_label}"
+
+        if state == "ALREADY_GREEN":
+            matched_count += 1
+            summaries.append(
+                RowMatchSummary(
+                    row_index=row.row_index,
+                    po_number=display_po_num,
+                    overall_status="MATCHED",
+                    invoice_file="(Already Verified)",
+                    details="Already matched in uploaded file (skipped re-check).",
+                    parameter_statuses={p: "MATCH" for p in parameter_columns},
+                    parameter_display={p: (_format_plain_number(row.parameters.get(p, "")) or "-") for p in parameter_columns},
+                )
+            )
+            continue
 
         if state == "MISSING":
+            lookup = meta[0]
             yellow_count += 1
             reason = lookup.error_reason or "PO folder or Tax Invoice missing in Drive."
             annotations.append(
@@ -217,17 +294,40 @@ def run_matching_pipeline(
             summaries.append(
                 RowMatchSummary(
                     row_index=row.row_index,
-                    po_number=row.po_number,
+                    po_number=display_po_num,
                     overall_status="PO_OR_INVOICE_MISSING",
                     invoice_file=None,
                     details=reason,
                     parameter_statuses={},
-                    parameter_display={p: (v if v != "" else "-") for p, v in row.parameters.items()},
+                    parameter_display={p: (_format_plain_number(row.parameters.get(p, "")) or "-") for p in parameter_columns},
                 )
             )
             continue
 
-        comparisons = comparisons_by_idx[idx]
+        selected_name, missing_reason, comparisons = comparisons_by_idx[idx]
+        if missing_reason is not None or selected_name is None:
+            yellow_count += 1
+            reason = missing_reason or "Tax Invoice not found in PO folder."
+            annotations.append(
+                CellAnnotation(
+                    row_index=row.row_index,
+                    column_name=po_column,
+                    color_hex=ExcelColors.YELLOW,
+                    comment_text=reason,
+                )
+            )
+            summaries.append(
+                RowMatchSummary(
+                    row_index=row.row_index,
+                    po_number=display_po_num,
+                    overall_status="PO_OR_INVOICE_MISSING",
+                    invoice_file=None,
+                    details=reason,
+                    parameter_statuses={},
+                    parameter_display={p: (_format_plain_number(row.parameters.get(p, "")) or "-") for p in parameter_columns},
+                )
+            )
+            continue
         comp_by_name = {c.parameter_name: c for c in comparisons}
 
         row_has_issue = False
@@ -261,6 +361,7 @@ def run_matching_pipeline(
                         row_index=row.row_index,
                         column_name=param_name,
                         color_hex=ExcelColors.GREEN,
+                        clear_comment=True,
                     )
                 )
             else:
@@ -292,9 +393,9 @@ def run_matching_pipeline(
             summaries.append(
                 RowMatchSummary(
                     row_index=row.row_index,
-                    po_number=row.po_number,
+                    po_number=display_po_num,
                     overall_status="DISCREPANCY",
-                    invoice_file=lookup.invoice_name,
+                    invoice_file=selected_name,
                     details=" | ".join(issue_notes),
                     parameter_statuses=param_statuses,
                     parameter_display=param_display,
@@ -302,20 +403,45 @@ def run_matching_pipeline(
             )
         else:
             matched_count += 1
+            is_fixed = row.had_prior_issue
+            border_hex = "006100" if is_fixed else None
+            if is_fixed:
+                # Re-apply border across every parameter cell in the row so the entire row stands out
+                for param_name in parameter_columns:
+                    annotations.append(
+                        CellAnnotation(
+                            row_index=row.row_index,
+                            column_name=param_name,
+                            color_hex=ExcelColors.GREEN,
+                            clear_comment=True,
+                            border_color_hex=border_hex,
+                        )
+                    )
             annotations.append(
                 CellAnnotation(
                     row_index=row.row_index,
                     column_name=po_column,
                     color_hex=ExcelColors.GREEN,
+                    comment_text=(
+                        "Mismatch corrected: All parameters now match."
+                        if is_fixed
+                        else None
+                    ),
+                    clear_comment=not is_fixed,
+                    border_color_hex=border_hex,
                 )
             )
             summaries.append(
                 RowMatchSummary(
                     row_index=row.row_index,
-                    po_number=row.po_number,
-                    overall_status="MATCHED",
-                    invoice_file=lookup.invoice_name,
-                    details="All 5 parameters matched.",
+                    po_number=display_po_num,
+                    overall_status="FIXED_MATCHED" if is_fixed else "MATCHED",
+                    invoice_file=selected_name,
+                    details=(
+                        "Updated to correct data: all parameters now match."
+                        if is_fixed
+                        else ("All parameters matched." + (f" ({part_label.strip(' ()')})" if part_label else ""))
+                    ),
                     parameter_statuses=param_statuses,
                     parameter_display=param_display,
                 )
