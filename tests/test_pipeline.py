@@ -345,3 +345,29 @@ def test_month_purchase_orders_random_filename_and_hsn_parts(tmp_path: Path) -> 
     assert result.summaries[1].po_number == "PO-3001 (Part B)"
     assert result.summaries[1].invoice_file == "doc_random_991.pdf"
     assert result.summaries[2].overall_status == "DUPLICATE_PO"
+
+
+def test_title_banner_row_skipped_for_header_detection() -> None:
+    from src.excel_processor import read_excel_headers, read_excel_rows
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "PO_Tax_Invoice_Master"
+    ws.append(["MINIMINES CLEANTECH SOLUTIONS PVT. LTD. - PO & TAX INVOICE REGISTER"])
+    ws.merge_cells("A1:E1")
+    ws.append([])
+    ws.append(["Month", "PO Number", "HSN", "Invoice Number", "Vendor Name"])
+    ws.append(["April", "PO-4001", "85491900", "INV-4001", "Alpha Corp"])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    headers, sheet = read_excel_headers(buf.getvalue())
+    assert sheet == "PO_Tax_Invoice_Master"
+    assert headers == ["Month", "PO Number", "HSN", "Invoice Number", "Vendor Name"]
+
+    rows, _ = read_excel_rows(buf.getvalue(), "PO Number", ["Month", "HSN", "Invoice Number", "Vendor Name"])
+    assert len(rows) == 1
+    assert rows[0].row_index == 4
+    assert rows[0].po_number == "PO-4001"
+    assert rows[0].parameters["Month"] == "April"

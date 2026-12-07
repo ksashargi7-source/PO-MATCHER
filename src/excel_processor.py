@@ -86,11 +86,45 @@ def _resolve_formula_value(ws_values: Any, ws_formulas: Any, formula: str) -> An
     return None
 
 
+def _detect_header_row(ws: Any, max_scan_rows: int = 15) -> int:
+    """Find the 1-based row index of the real header row, skipping merged title/banner rows."""
+    header_keywords = (
+        "po",
+        "month",
+        "invoice",
+        "date",
+        "hsn",
+        "vendor",
+        "supplier",
+        "qty",
+        "quantity",
+        "rate",
+        "amount",
+        "material",
+        "gst",
+    )
+    best_row = 1
+    best_score = -1
+    limit = min(max_scan_rows, ws.max_row or 1)
+    for r_idx in range(1, limit + 1):
+        vals = [_stringify_cell(cell.value) for cell in ws[r_idx]]
+        non_empty = [v for v in vals if v]
+        if len(non_empty) < 2:
+            continue
+        kw_hits = sum(1 for v in non_empty if any(k in v.lower() for k in header_keywords))
+        score = len(non_empty) * 10 + kw_hits * 3
+        if score > best_score:
+            best_score = score
+            best_row = r_idx
+    return best_row
+
+
 def read_excel_headers(excel_bytes: bytes, sheet_name: str | None = None) -> tuple[list[str], str]:
     """Return column headers and active/selected sheet name from an Excel workbook."""
     wb = openpyxl.load_workbook(io.BytesIO(excel_bytes), data_only=True)
     ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
-    headers = [_stringify_cell(cell.value) for cell in ws[1]]
+    header_row_idx = _detect_header_row(ws)
+    headers = [_stringify_cell(cell.value) for cell in ws[header_row_idx]]
     return [h for h in headers if h], ws.title
 
 
@@ -106,8 +140,9 @@ def read_excel_rows(
     ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
     ws_formulas = wb_formulas[ws.title]
 
+    header_row_idx = _detect_header_row(ws)
     header_map: dict[str, int] = {}
-    for col_idx, cell in enumerate(ws[1], start=1):
+    for col_idx, cell in enumerate(ws[header_row_idx], start=1):
         name = _stringify_cell(cell.value)
         if name:
             header_map[name] = col_idx
@@ -135,7 +170,7 @@ def read_excel_rows(
         return str(rgb).upper()
 
     rows: list[ExcelRowData] = []
-    for row_idx in range(2, ws.max_row + 1):
+    for row_idx in range(header_row_idx + 1, ws.max_row + 1):
         po_val = _read_cell_str(row_idx, header_map[po_column])
         if po_val.strip().lower() in ("total", "grand total", "sub total", "subtotal"):
             continue
@@ -178,8 +213,9 @@ def apply_annotations_to_excel(
     wb = openpyxl.load_workbook(io.BytesIO(excel_bytes))
     ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
 
+    header_row_idx = _detect_header_row(ws)
     header_map: dict[str, int] = {}
-    for col_idx, cell in enumerate(ws[1], start=1):
+    for col_idx, cell in enumerate(ws[header_row_idx], start=1):
         name = _stringify_cell(cell.value)
         if name:
             header_map[name] = col_idx
